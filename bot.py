@@ -35,7 +35,7 @@ from telegram.ext import (
 )
 
 # ---------------------------------------------------------------- cấu hình ---
-TOKEN = os.getenv("8980505537:AAFWlusBjhxLV8Uuu52zPb69BwcLzajZ7sQ") or (sys.argv[1] if len(sys.argv) > 1 else "")
+TOKEN = os.getenv("BOT_TOKEN") or (sys.argv[1] if len(sys.argv) > 1 else "")
 MAX_MB = 49
 TIKTOK_API = "https://www.tikwm.com/api/"
 PROXY = os.getenv("PROXY")
