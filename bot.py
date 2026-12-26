@@ -49,7 +49,7 @@ COBALT_API = os.getenv("COBALT_API", "https://api.cobalt.tools/")
 PROXY = os.getenv("PROXY")
 COOKIES = os.getenv("IG_COOKIES")
 LIVE_SECS = 3
-LOADING_IMG = "loading.jpg"
+LOADING_IMG = "loading.JPG"
 START_TIME = time.time()
 
 URL_RE = re.compile(r"https?://\S+", re.I)
