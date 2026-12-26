@@ -5,7 +5,7 @@ MediaGrab Bot — Tải video/ảnh/Live Photo TikTok / Instagram / Threads vào
 
 Chạy:
     pip install -r requirements.txt
-    export BOT_TOKEN="123456:ABC..."   (hoặc: python bot.py <token>)
+    export BOT_TOKEN="8980505537:AAFWlusBjhxLV8Uuu52zPb69BwcLzajZ7sQ"   (hoặc: python bot.py <token>)
     python bot.py
 
 Tùy chọn:
@@ -20,7 +20,27 @@ import uuid
 import shutil
 import logging
 import tempfile
-import subprocess
+import subprocess 
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"Bot is running!")
+
+    def log_message(self, format, *args):
+        return
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    server.serve_forever()
+
+threading.Thread(target=run_health_server, daemon=True).start()
+
 
 import requests
 from telegram import Update
