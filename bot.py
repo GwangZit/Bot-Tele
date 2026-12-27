@@ -4,7 +4,7 @@
 TikTokDown — Tải video/ảnh/nhạc TikTok / Facebook / Reels / Instagram / Threads.
 Tính năng:
 - Chọn ngôn ngữ 🇻🇳 Tiếng Việt / 🇺🇸 English ngay khi bắt đầu (/start)
-- Hiển thị quốc gia (country/region kèm cờ) + caption gốc của video TikTok
+- Reply tin nhắn riêng dưới video/ảnh TikTok: <blockquote>@username + caption</blockquote> + Country: ...
 - HTTP Health Server (GET + HEAD) cho Render & UptimeRobot
 - Ảnh chờ loading.JPG + Menu nút bấm xếp dọc giống TikArchive
 - Caption Source ❖ Via (bấm được)
@@ -60,6 +60,14 @@ FACEBOOK_HOSTS = ("facebook.com", "fb.watch", "fb.com", "fb.gg")
 INSTA_HOSTS = ("instagram.com", "instagr.am")
 THREADS_HOSTS = ("threads.net", "threads.com")
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")
+
+COUNTRY_NAMES = {
+    "VN": "Viet Nam", "US": "United States", "JP": "Japan", "KR": "South Korea",
+    "CN": "China", "TW": "Taiwan", "HK": "Hong Kong", "TH": "Thailand",
+    "ID": "Indonesia", "MY": "Malaysia", "SG": "Singapore", "PH": "Philippines",
+    "GB": "United Kingdom", "FR": "France", "DE": "Germany", "RU": "Russia",
+    "AU": "Australia", "CA": "Canada", "BR": "Brazil", "IN": "India",
+}
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -252,13 +260,11 @@ def format_uptime(seconds: float) -> str:
     return " ".join(parts)
 
 
-def region_flag(code: str) -> str:
-    """Đổi mã quốc gia ISO 2 chữ (VD: VN, US, JP) thành emoji cờ."""
-    if not code or len(code) != 2:
-        return ""
+def country_name(code: str) -> str:
+    if not code:
+        return "Unknown"
     c = code.upper()
-    flag = "".join(chr(127397 + ord(ch)) for ch in c if "A" <= ch <= "Z")
-    return f"{flag} {c}" if len(flag) == 2 else c
+    return COUNTRY_NAMES.get(c, c)
 
 
 def make_source_caption(url: str, bot_username: str = "", extra: str = "") -> str:
@@ -271,13 +277,24 @@ def make_source_caption(url: str, bot_username: str = "", extra: str = "") -> st
     return src_line
 
 
-def build_tiktok_caption(url: str, info: dict, bot_username: str = "") -> str:
-    extra_parts = []
-    if info.get("region"):
-        extra_parts.append(f"📍 {region_flag(info['region'])}")
-    if info.get("title"):
-        extra_parts.append(info["title"])
-    return make_source_caption(url, bot_username, "\n".join(extra_parts))
+async def send_tiktok_info_reply(reply_to_msg, info: dict):
+    """Reply giống TikArchive: blockquote (@user + caption) và Country: ..."""
+    if not reply_to_msg:
+        return
+    username = f"@{html.escape(info['author_id'])}" if info.get("author_id") else ""
+    title = html.escape(info.get("title") or "")
+    quote_lines = [line for line in (username, title) if line]
+    if quote_lines:
+        body = f"<blockquote>{chr(10).join(quote_lines)}</blockquote>\n"
+    else:
+        body = ""
+    c_name = html.escape(country_name(info.get("region", "")))
+    text = f"{body}Country: {c_name}"
+    await reply_to_msg.reply_text(
+        text=text,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
 
 
 async def update_status(msg, text: str, reply_markup=None):
@@ -303,14 +320,17 @@ def tiktok_via_tikwm(url: str) -> dict:
     if data.get("code") != 0 or not data.get("data"):
         raise RuntimeError(f"tikwm: {data.get('msg', 'unknown error')}")
     d = data["data"]
-    author = d.get("author", {}).get("nickname", "") if isinstance(d.get("author"), dict) else ""
+    author_obj = d.get("author") if isinstance(d.get("author"), dict) else {}
+    author_name = author_obj.get("nickname", "")
+    author_id = author_obj.get("unique_id", "")
 
     return {
         "video": d.get("hdplay") or d.get("play") or d.get("wmplay"),
         "music": d.get("music"),
         "images": d.get("images") or [],
-        "title": (d.get("title") or "")[:700],
-        "author": author,
+        "title": (d.get("title") or "")[:900],
+        "author": author_name,
+        "author_id": author_id,
         "region": (d.get("region") or "").upper(),
     }
 
@@ -444,6 +464,7 @@ def split_files(paths: list[str]) -> tuple[list[str], list[str]]:
 
 
 async def send_album(message, images: list[str], caption: str):
+    last_msg = None
     for i in range(0, len(images), 10):
         group = images[i:i + 10]
         media = []
@@ -459,12 +480,15 @@ async def send_album(message, images: list[str], caption: str):
                         parse_mode="HTML" if (i == 0 and j == 0) else None,
                     )
                 )
-            await message.reply_media_group(
+            msgs = await message.reply_media_group(
                 media=media, read_timeout=120, write_timeout=120, connect_timeout=60
             )
+            if last_msg is None and msgs:
+                last_msg = msgs[0]
         finally:
             for f in opened:
                 f.close()
+    return last_msg
 
 
 async def send_video(message, path: str, caption: str):
@@ -472,7 +496,7 @@ async def send_video(message, path: str, caption: str):
     if size > MAX_MB * 1024 * 1024:
         raise RuntimeError(f"File too large ({size // (1024 * 1024)}MB > {MAX_MB}MB)")
     with open(path, "rb") as f:
-        await message.reply_video(
+        return await message.reply_video(
             video=f,
             caption=caption[:1024],
             parse_mode="HTML",
@@ -500,16 +524,16 @@ async def process_media(message, url: str, mode: str, status_msg, bot_username: 
             if platform == "tiktok":
                 info = tiktok_via_tikwm(url)
                 if info.get("music"):
-                    cap_tiktok = build_tiktok_caption(url, info, bot_username)
                     path = os.path.join(tmp, "audio.mp3")
                     download_to(path, info["music"])
                     with open(path, "rb") as f:
-                        await message.reply_audio(
+                        sent = await message.reply_audio(
                             audio=f,
                             title=f"{info['author'] or 'tiktok'}_audio.mp3",
-                            caption=cap_tiktok[:1024],
+                            caption=cap_src,
                             parse_mode="HTML",
                         )
+                    await send_tiktok_info_reply(sent, info)
                     await status_msg.delete()
                     return
 
@@ -536,7 +560,6 @@ async def process_media(message, url: str, mode: str, status_msg, bot_username: 
         if platform == "tiktok":
             try:
                 info = tiktok_via_tikwm(url)
-                cap_tiktok = build_tiktok_caption(url, info, bot_username)
 
                 if mode == "image":
                     if not info["images"]:
@@ -547,7 +570,8 @@ async def process_media(message, url: str, mode: str, status_msg, bot_username: 
                         p = os.path.join(tmp, f"img_{idx:02d}.jpg")
                         download_to(p, iu)
                         paths.append(p)
-                    await send_album(message, paths, cap_tiktok)
+                    sent = await send_album(message, paths, cap_src)
+                    await send_tiktok_info_reply(sent, info)
                     await status_msg.delete()
                     return
 
@@ -558,13 +582,14 @@ async def process_media(message, url: str, mode: str, status_msg, bot_username: 
                         p = os.path.join(tmp, f"img_{idx:02d}.jpg")
                         download_to(p, iu)
                         paths.append(p)
-                    await send_album(message, paths, cap_tiktok)
+                    sent = await send_album(message, paths, cap_src)
+                    await send_tiktok_info_reply(sent, info)
                     if info.get("music"):
                         mp3 = os.path.join(tmp, "audio.mp3")
                         download_to(mp3, info["music"])
                         with open(mp3, "rb") as f:
                             await message.reply_audio(
-                                audio=f, title="tiktok_audio.mp3", caption=cap_tiktok[:1024], parse_mode="HTML",
+                                audio=f, title="tiktok_audio.mp3", caption=cap_src, parse_mode="HTML",
                             )
                     await status_msg.delete()
                     return
@@ -574,7 +599,8 @@ async def process_media(message, url: str, mode: str, status_msg, bot_username: 
                 path = os.path.join(tmp, "tiktok.mp4")
                 download_to(path, info["video"])
                 await update_status(status_msg, t(user_id, "sending_video"))
-                await send_video(message, path, cap_tiktok)
+                sent = await send_video(message, path, cap_src)
+                await send_tiktok_info_reply(sent, info)
                 await status_msg.delete()
                 return
 
