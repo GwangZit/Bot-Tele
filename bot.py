@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TikTokDown — Tải video/ảnh/nhạc/Live Photo TikTok / Facebook / Reels / Instagram / Threads.
-Đã tích hợp sẵn:
+TikTokDown — Tải video/ảnh/nhạc TikTok / Facebook / Reels / Instagram / Threads.
+Tính năng:
+- Chọn ngôn ngữ 🇻🇳 Tiếng Việt / 🇺🇸 English ngay khi bắt đầu (/start)
 - HTTP Health Server (GET + HEAD) cho Render & UptimeRobot
 - Ảnh chờ loading.JPG + Menu nút bấm xếp dọc giống TikArchive
 - Caption Source ❖ Via (bấm được)
-- Cobalt API + fallback yt-dlp cho Facebook / Reels / Instagram / Threads
-- Hỗ trợ lấy Live Photo gốc TikTok + gắn chung ContentIdentifier (iOS) cho JPG & MOV
-- Gửi file ảnh tĩnh/MOV dạng Document (không nén) giữ nguyên metadata
+- Tối ưu URL Instagram + Cobalt API (20s) + fallback yt-dlp
+- Đầy đủ lựa chọn Video / VideoGallery / Photos / Audio (MP3)
 - Lệnh /status chỉ Admin (5086977961) mới dùng được, ẩn khỏi menu /start
 """
 import os
@@ -50,7 +50,6 @@ TIKTOK_API = "https://www.tikwm.com/api/"
 COBALT_API = os.getenv("COBALT_API", "https://api.cobalt.tools/")
 PROXY = os.getenv("PROXY")
 COOKIES = os.getenv("IG_COOKIES")
-LIVE_SECS = 3
 LOADING_IMG = "loading.JPG"
 START_TIME = time.time()
 
@@ -68,6 +67,108 @@ logging.basicConfig(
 log = logging.getLogger("tiktokdown")
 
 URL_CACHE: dict[str, str] = {}
+USER_LANG: dict[int, str] = {}  # Lưu ngôn ngữ theo user_id: 'vi' hoặc 'en'
+
+# --------------------------------------------------------------- ngôn ngữ ----
+TEXTS = {
+    "vi": {
+        "help": (
+            "🎬 *TikTokDown*\n"
+            "Gửi link *TikTok / Facebook / Reels / Instagram / Threads* để chọn tải:\n"
+            "• 🎬 Video không watermark\n"
+            "• 🖼 Ảnh / Album ảnh\n"
+            "• 🎵 Nhạc MP3 (hỗ trợ mọi nền tảng)\n\n"
+            "*Danh sách lệnh:*\n"
+            "/start — Chọn ngôn ngữ & mở menu chính\n"
+            "/help — Xem hướng dẫn\n"
+            "/audio `<link>` — Tải nhanh nhạc MP3\n\n"
+            f"📦 Giới hạn file: {MAX_MB}MB (giới hạn Telegram)."
+        ),
+        "btn_help": "📖 Hướng dẫn",
+        "btn_lang": "🌐 Đổi ngôn ngữ",
+        "btn_photos": "Photos (Ảnh)",
+        "btn_video": "Video",
+        "btn_gallery": "VideoGallery ({n} ảnh + nhạc)",
+        "btn_audio": "Audio (MP3)",
+        "choose_variant": "Chọn định dạng muốn tải:",
+        "checking": "⏳ Đang kiểm tra nội dung...",
+        "processing": "⏳ Đang xử lý ({mode})...",
+        "extracting_audio": "🎵 Đang tách nhạc MP3...",
+        "sending_video": "📤 Đang gửi video...",
+        "sending_video_multi": "📤 Đang gửi video ({i}/{total})...",
+        "sending_images": "📤 Đang gửi {n} ảnh...",
+        "unsupported": "❌ Link không thuộc TikTok / Facebook / Reels / Instagram / Threads.",
+        "expired": "⚠️ Link đã hết hạn, bạn gửi lại link giúp mình nhé.",
+        "audio_usage": "Cú pháp: `/audio <link>`",
+        "no_video_audio": "Không tìm thấy video để tách nhạc.",
+        "no_image_tiktok": "Link này là video, không phải bài đăng ảnh.",
+        "no_video_tiktok": "Không tìm thấy video nào.",
+        "no_image": "Không tìm thấy ảnh nào trong link này.",
+        "no_video": "Không tìm thấy video nào trong link này.",
+        "no_media": "Không tải được nội dung nào.",
+        "failed": "❌ Thất bại: {e}",
+        "lang_saved": "✅ Đã chuyển sang Tiếng Việt!",
+    },
+    "en": {
+        "help": (
+            "🎬 *TikTokDown*\n"
+            "Send a *TikTok / Facebook / Reels / Instagram / Threads* link to download:\n"
+            "• 🎬 Video without watermark\n"
+            "• 🖼 Photos / Photo Album\n"
+            "• 🎵 Audio MP3 (all platforms supported)\n\n"
+            "*Commands:*\n"
+            "/start — Choose language & main menu\n"
+            "/help — Show instructions\n"
+            "/audio `<link>` — Quick download MP3 audio\n\n"
+            f"📦 File size limit: {MAX_MB}MB (Telegram limit)."
+        ),
+        "btn_help": "📖 Instructions",
+        "btn_lang": "🌐 Change language",
+        "btn_photos": "Photos",
+        "btn_video": "Video",
+        "btn_gallery": "VideoGallery ({n} photos + audio)",
+        "btn_audio": "Audio (MP3)",
+        "choose_variant": "Choose download variant:",
+        "checking": "⏳ Checking media...",
+        "processing": "⏳ Processing ({mode})...",
+        "extracting_audio": "🎵 Extracting MP3 audio...",
+        "sending_video": "📤 Sending video...",
+        "sending_video_multi": "📤 Sending video ({i}/{total})...",
+        "sending_images": "📤 Sending {n} photos...",
+        "unsupported": "❌ Unsupported link. Please send TikTok / Facebook / Reels / Instagram / Threads.",
+        "expired": "⚠️ Link expired, please send the link again.",
+        "audio_usage": "Usage: `/audio <link>`",
+        "no_video_audio": "No video found to extract audio.",
+        "no_image_tiktok": "This link is a video, not a photo post.",
+        "no_video_tiktok": "No video found.",
+        "no_image": "No photos found in this link.",
+        "no_video": "No videos found in this link.",
+        "no_media": "No media could be downloaded.",
+        "failed": "❌ Failed: {e}",
+        "lang_saved": "✅ Language set to English!",
+    },
+}
+
+
+def get_lang(user_id: int | None) -> str:
+    if user_id and user_id in USER_LANG:
+        return USER_LANG[user_id]
+    return "vi"
+
+
+def t(user_id: int | None, key: str, **kwargs) -> str:
+    lang = get_lang(user_id)
+    text = TEXTS.get(lang, TEXTS["vi"]).get(key, key)
+    return text.format(**kwargs) if kwargs else text
+
+
+def language_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🇻🇳 Tiếng Việt", callback_data="lang:vi"),
+            InlineKeyboardButton("🇺🇸 English", callback_data="lang:en"),
+        ]
+    ])
 
 
 # -------------------------------------------- Web Server cho Render & Uptime --
@@ -115,6 +216,15 @@ def detect_platform(url: str) -> str | None:
         if h in low:
             return "threads"
     return None
+
+
+def clean_instagram_url(url: str) -> str:
+    """Loại bỏ tham số rác (?igsh=..., ?utm_source=...) và chuẩn hóa /reels/ -> /reel/."""
+    if any(h in url.lower() for h in INSTA_HOSTS):
+        base = url.split("?", 1)[0].split("#", 1)[0]
+        base = base.replace("/reels/", "/reel/")
+        return base
+    return url
 
 
 def cache_url(url: str) -> str:
@@ -172,18 +282,14 @@ def tiktok_via_tikwm(url: str) -> dict:
     r.raise_for_status()
     data = r.json()
     if data.get("code") != 0 or not data.get("data"):
-        raise RuntimeError(f"tikwm: {data.get('msg', 'không rõ lỗi')}")
+        raise RuntimeError(f"tikwm: {data.get('msg', 'unknown error')}")
     d = data["data"]
     author = d.get("author", {}).get("nickname", "") if isinstance(d.get("author"), dict) else ""
-
-    images = d.get("images") or []
-    live_items = d.get("live_images") if isinstance(d.get("live_images"), list) else []
 
     return {
         "video": d.get("hdplay") or d.get("play") or d.get("wmplay"),
         "music": d.get("music"),
-        "images": images,
-        "live_items": live_items,
+        "images": d.get("images") or [],
         "title": (d.get("title") or "TikTok")[:900],
         "author": author,
     }
@@ -220,17 +326,22 @@ def download_to(path: str, url: str):
 
 # ------------------------------------ FB / Reels / IG / Threads qua Cobalt ---
 def download_via_cobalt(url: str, outdir: str) -> list[str]:
+    url = clean_instagram_url(url)
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     }
-    payload = {"url": url, "videoQuality": "720"}
+    payload = {
+        "url": url,
+        "videoQuality": "1080",
+        "filenameStyle": "basic",
+    }
     r = requests.post(
         COBALT_API,
         json=payload,
         headers=headers,
-        timeout=30,
+        timeout=20,
         proxies={"http": PROXY, "https": PROXY} if PROXY else None,
     )
     r.raise_for_status()
@@ -239,8 +350,10 @@ def download_via_cobalt(url: str, outdir: str) -> list[str]:
     status = data.get("status")
     files = []
     if status in ("tunnel", "redirect") and data.get("url"):
-        path = os.path.join(outdir, "cobalt_media.mp4")
-        download_to(path, data["url"])
+        dl_url = data["url"]
+        ext = ".jpg" if any(e in dl_url.lower() for e in (".jpg", ".jpeg", ".png", ".webp")) else ".mp4"
+        path = os.path.join(outdir, f"cobalt_media{ext}")
+        download_to(path, dl_url)
         files.append(path)
     elif status == "picker" and data.get("picker"):
         for idx, item in enumerate(data["picker"][:20]):
@@ -252,19 +365,22 @@ def download_via_cobalt(url: str, outdir: str) -> list[str]:
             download_to(path, item_url)
             files.append(path)
     else:
-        raise RuntimeError(f"cobalt: {data.get('error', {}).get('code', 'không rõ lỗi')}")
+        raise RuntimeError(f"cobalt: {data.get('error', {}).get('code', 'unknown error')}")
     return files
 
 
 # ----------------------------------------------------- fallback qua yt-dlp ---
 def download_with_ytdlp(url: str, outdir: str, playlist: bool = False) -> list[str]:
-    out_tpl = os.path.join(outdir, "%(id).60s_%(n).3s.%(ext)s")
+    url = clean_instagram_url(url)
+    out_tpl = os.path.join(outdir, "%(id).60s_%(autonumber)02d.%(ext)s")
     cmd = [
         sys.executable, "-m", "yt_dlp",
-        "-f", "mp4/bv*+ba/b",
+        "-f", "best[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/best",
         "--no-warnings",
+        "--ignore-errors",
         "--max-filesize", f"{MAX_MB}M",
         "--merge-output-format", "mp4",
+        "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "-o", out_tpl,
     ]
     cmd += ["--yes-playlist"] if playlist else ["--no-playlist"]
@@ -278,11 +394,10 @@ def download_with_ytdlp(url: str, outdir: str, playlist: bool = False) -> list[s
     files = sorted(
         glob.glob(os.path.join(outdir, "*")),
         key=os.path.getmtime,
-        reverse=True,
     )
     if not files:
         err = (proc.stderr or proc.stdout or "").strip().splitlines()
-        tail = err[-1] if err else "không rõ lỗi"
+        tail = err[-1] if err else "unknown error"
         raise RuntimeError(f"yt-dlp: {tail[:300]}")
     return files
 
@@ -297,77 +412,8 @@ def extract_mp3_from_video(video_path: str, out_dir: str) -> str:
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if proc.returncode or not os.path.isfile(mp3_path):
-        raise RuntimeError("Không thể tách nhạc MP3 từ video này.")
+        raise RuntimeError("Could not extract MP3 audio from this video.")
     return mp3_path
-
-
-# --------------------------------------------------------- Live Photo maker --
-def tag_live_photo_pair(img_path: str, mov_src_path: str, out_dir: str, reencode: bool = False) -> tuple[str, str]:
-    asset_id = str(uuid.uuid4()).upper()
-    out_img = os.path.join(out_dir, "IMG_LIVE.JPG")
-    out_mov = os.path.join(out_dir, "IMG_LIVE.MOV")
-
-    if reencode:
-        cmd_mov = [
-            "ffmpeg", "-y",
-            "-t", str(LIVE_SECS),
-            "-i", mov_src_path,
-            "-vf", "scale='min(720,iw)':-2:flags=lanczos,fps=30",
-            "-an",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "26",
-            "-threads", "1",
-            "-pix_fmt", "yuv420p",
-            "-movflags", "use_metadata_tags+faststart",
-            "-metadata", f"com.apple.quicktime.content.identifier={asset_id}",
-            "-metadata", "com.apple.quicktime.still-image-time=0",
-            out_mov,
-        ]
-    else:
-        cmd_mov = [
-            "ffmpeg", "-y",
-            "-i", mov_src_path,
-            "-c", "copy",
-            "-movflags", "use_metadata_tags+faststart",
-            "-metadata", f"com.apple.quicktime.content.identifier={asset_id}",
-            "-metadata", "com.apple.quicktime.still-image-time=0",
-            out_mov,
-        ]
-
-    proc = subprocess.run(cmd_mov, capture_output=True, text=True, timeout=60)
-    if proc.returncode or not os.path.isfile(out_mov):
-        tail = (proc.stderr or "").strip().splitlines()
-        raise RuntimeError(f"ffmpeg: {tail[-1][:200] if tail else 'không rõ lỗi'}")
-
-    if shutil.which("exiftool"):
-        p_ex = subprocess.run(
-            ["exiftool", "-overwrite_original", f"-ContentIdentifier={asset_id}", "-o", out_img, img_path],
-            capture_output=True, text=True, timeout=30,
-        )
-        if p_ex.returncode or not os.path.isfile(out_img):
-            shutil.copy2(img_path, out_img)
-    else:
-        shutil.copy2(img_path, out_img)
-
-    return out_img, out_mov
-
-
-def extract_still_frame(video_path: str, out_dir: str) -> str:
-    img = os.path.join(out_dir, "still.jpg")
-    cmd = [
-        "ffmpeg", "-y", "-ss", "0.5", "-i", video_path,
-        "-vframes", "1", "-vf", "scale='min(1080,iw)':-2:flags=lanczos", "-q:v", "2", img,
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    if proc.returncode or not os.path.isfile(img):
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", video_path, "-vframes", "1", "-q:v", "2", img],
-            capture_output=True, text=True, timeout=30,
-        )
-    if not os.path.isfile(img):
-        raise RuntimeError("Không tạo được ảnh tĩnh từ video.")
-    return img
 
 
 # -------------------------------------------------------------- gửi Telegram --
@@ -404,7 +450,7 @@ async def send_album(message, images: list[str], caption: str):
 async def send_video(message, path: str, caption: str):
     size = os.path.getsize(path)
     if size > MAX_MB * 1024 * 1024:
-        raise RuntimeError(f"File quá lớn ({size // (1024 * 1024)}MB > {MAX_MB}MB)")
+        raise RuntimeError(f"File too large ({size // (1024 * 1024)}MB > {MAX_MB}MB)")
     with open(path, "rb") as f:
         await message.reply_video(
             video=f,
@@ -418,10 +464,10 @@ async def send_video(message, path: str, caption: str):
 
 
 # ----------------------------------------------------------------- xử lý tải --
-async def process_media(message, url: str, mode: str, status_msg, bot_username: str = ""):
+async def process_media(message, url: str, mode: str, status_msg, bot_username: str = "", user_id: int | None = None):
     platform = detect_platform(url)
     if not platform:
-        await update_status(status_msg, "❌ Link không thuộc TikTok / Facebook / Reels / Instagram / Threads.")
+        await update_status(status_msg, t(user_id, "unsupported"))
         return
 
     tmp = tempfile.mkdtemp(prefix="td_")
@@ -430,7 +476,7 @@ async def process_media(message, url: str, mode: str, status_msg, bot_username: 
 
         # ---- Chế độ Audio (MP3) ----
         if mode == "audio":
-            await update_status(status_msg, "🎵 Đang tách nhạc MP3...")
+            await update_status(status_msg, t(user_id, "extracting_audio"))
             if platform == "tiktok":
                 info = tiktok_via_tikwm(url)
                 if info.get("music"):
@@ -453,7 +499,7 @@ async def process_media(message, url: str, mode: str, status_msg, bot_username: 
                 files = download_with_ytdlp(url, tmp)
             _, vids = split_files(files)
             if not vids:
-                raise RuntimeError("Không tìm thấy video để tách nhạc.")
+                raise RuntimeError(t(user_id, "no_video_audio"))
             mp3 = extract_mp3_from_video(vids[0], tmp)
             with open(mp3, "rb") as f:
                 await message.reply_audio(
@@ -465,97 +511,15 @@ async def process_media(message, url: str, mode: str, status_msg, bot_username: 
             await status_msg.delete()
             return
 
-        # ---- Chế độ Live Photo ----
-        if mode == "live":
-            await update_status(status_msg, "📸 Đang xử lý Live Photo chuẩn iOS...")
-            if platform == "tiktok":
-                info = tiktok_via_tikwm(url)
-
-                if info.get("live_items"):
-                    for idx, item in enumerate(info["live_items"][:10], 1):
-                        img_u = item.get("image") if isinstance(item, dict) else None
-                        vid_u = item.get("video") if isinstance(item, dict) else item
-                        if not vid_u:
-                            continue
-                        raw_vid = os.path.join(tmp, f"raw_{idx}.mp4")
-                        download_to(raw_vid, vid_u)
-                        raw_img = os.path.join(tmp, f"raw_{idx}.jpg")
-                        if img_u:
-                            download_to(raw_img, img_u)
-                        else:
-                            raw_img = extract_still_frame(raw_vid, tmp)
-
-                        out_img, out_mov = tag_live_photo_pair(raw_img, raw_vid, tmp, reencode=False)
-                        with open(out_img, "rb") as fi:
-                            await message.reply_document(
-                                document=fi, filename=f"IMG_LIVE_{idx:02d}.JPG",
-                                caption=f"🖼 Ảnh gốc Live #{idx} (không nén)\n\n{cap_src}",
-                                parse_mode="HTML",
-                            )
-                        with open(out_mov, "rb") as fm:
-                            await message.reply_document(
-                                document=fm, filename=f"IMG_LIVE_{idx:02d}.MOV",
-                                caption=f"🎬 Video gốc Live #{idx} (đã gắn UUID)\n\n{cap_src}",
-                                parse_mode="HTML",
-                            )
-                    await status_msg.delete()
-                    return
-
-                if info.get("images") and info.get("video"):
-                    raw_img = os.path.join(tmp, "raw_still.jpg")
-                    download_to(raw_img, info["images"][0])
-                    raw_vid = os.path.join(tmp, "raw_live.mp4")
-                    download_to(raw_vid, info["video"])
-                    out_img, out_mov = tag_live_photo_pair(raw_img, raw_vid, tmp, reencode=False)
-                elif info.get("video"):
-                    raw_vid = os.path.join(tmp, "raw_v.mp4")
-                    download_to(raw_vid, info["video"])
-                    raw_img = extract_still_frame(raw_vid, tmp)
-                    out_img, out_mov = tag_live_photo_pair(raw_img, raw_vid, tmp, reencode=True)
-                else:
-                    raise RuntimeError("Bài này không có dữ liệu video/live photo.")
-            else:
-                try:
-                    files = download_via_cobalt(url, tmp)
-                except Exception as e:
-                    log.warning("cobalt fail (%s), fallback yt-dlp", e)
-                    files = download_with_ytdlp(url, tmp)
-                imgs, vids = split_files(files)
-                if not vids:
-                    raise RuntimeError("Chỉ thấy ảnh tĩnh, không có video.")
-                raw_img = imgs[0] if imgs else extract_still_frame(vids[0], tmp)
-                out_img, out_mov = tag_live_photo_pair(raw_img, vids[0], tmp, reencode=True)
-
-            await update_status(status_msg, "📤 Đang gửi cặp file Live Photo không nén...")
-            with open(out_img, "rb") as f:
-                await message.reply_document(
-                    document=f, filename="IMG_LIVE.JPG",
-                    caption=f"🖼 Ảnh tĩnh Live Photo (không nén giữ metadata)\n\n{cap_src}",
-                    parse_mode="HTML", read_timeout=120, write_timeout=120, connect_timeout=60,
-                )
-            with open(out_mov, "rb") as f:
-                await message.reply_document(
-                    document=f, filename="IMG_LIVE.MOV",
-                    caption=(
-                        "📱 <b>Cách nhập thành Live Photo iPhone:</b>\n"
-                        "1. Lưu cả 2 file (<b>IMG_LIVE.JPG</b> &amp; <b>IMG_LIVE.MOV</b>) về Tệp/Ảnh\n"
-                        "2. Dùng app <i>intoLive</i> / <i>Live Photo Importer</i> hoặc Shortcuts\n"
-                        "3. Chọn cặp file cùng tên để lưu thành Live Photo gốc\n\n"
-                        f"{cap_src}"
-                    ),
-                    parse_mode="HTML", read_timeout=120, write_timeout=120, connect_timeout=60,
-                )
-            await status_msg.delete()
-            return
-
-        # ---- Chế độ Video / Ảnh / Tất cả (auto) cho TikTok ----
+        # ---- Chế độ Video / Ảnh / VideoGallery cho TikTok ----
         if platform == "tiktok":
             try:
                 info = tiktok_via_tikwm(url)
+
                 if mode == "image":
                     if not info["images"]:
-                        raise RuntimeError("Link này là video, không phải bài đăng ảnh.")
-                    await update_status(status_msg, f"📤 Đang gửi {len(info['images'])} ảnh...")
+                        raise RuntimeError(t(user_id, "no_image_tiktok"))
+                    await update_status(status_msg, t(user_id, "sending_images", n=len(info["images"])))
                     paths = []
                     for idx, iu in enumerate(info["images"][:30]):
                         p = os.path.join(tmp, f"img_{idx:02d}.jpg")
@@ -566,7 +530,7 @@ async def process_media(message, url: str, mode: str, status_msg, bot_username: 
                     return
 
                 if mode == "auto" and info["images"]:
-                    await update_status(status_msg, f"📤 Đang gửi {len(info['images'])} ảnh...")
+                    await update_status(status_msg, t(user_id, "sending_images", n=len(info["images"])))
                     paths = []
                     for idx, iu in enumerate(info["images"][:30]):
                         p = os.path.join(tmp, f"img_{idx:02d}.jpg")
@@ -584,10 +548,10 @@ async def process_media(message, url: str, mode: str, status_msg, bot_username: 
                     return
 
                 if not info.get("video"):
-                    raise RuntimeError("Không tìm thấy video nào.")
+                    raise RuntimeError(t(user_id, "no_video_tiktok"))
                 path = os.path.join(tmp, "tiktok.mp4")
                 download_to(path, info["video"])
-                await update_status(status_msg, "📤 Đang gửi video...")
+                await update_status(status_msg, t(user_id, "sending_video"))
                 await send_video(message, path, cap_src)
                 await status_msg.delete()
                 return
@@ -601,7 +565,7 @@ async def process_media(message, url: str, mode: str, status_msg, bot_username: 
                 if imgs and mode in ("auto", "image"):
                     await send_album(message, imgs, cap_src)
                 if vids and mode in ("auto", "video"):
-                    await update_status(status_msg, "📤 Đang gửi video...")
+                    await update_status(status_msg, t(user_id, "sending_video"))
                     await send_video(message, vids[0], cap_src)
                 await status_msg.delete()
                 return
@@ -617,59 +581,55 @@ async def process_media(message, url: str, mode: str, status_msg, bot_username: 
 
         if mode == "image":
             if not imgs:
-                raise RuntimeError("Không tìm thấy ảnh nào trong link này.")
+                raise RuntimeError(t(user_id, "no_image"))
             await send_album(message, imgs, cap_src)
             await status_msg.delete()
             return
 
         if mode == "video":
             if not vids:
-                raise RuntimeError("Không tìm thấy video nào trong link này.")
+                raise RuntimeError(t(user_id, "no_video"))
+            total = len(vids[:3])
             for i, path in enumerate(vids[:3], 1):
-                await update_status(status_msg, f"📤 Đang gửi video ({i}/{len(vids[:3])})...")
+                await update_status(status_msg, t(user_id, "sending_video_multi", i=i, total=total))
                 await send_video(message, path, cap_src)
             await status_msg.delete()
             return
 
         if imgs:
             await send_album(message, imgs, cap_src)
+        total = len(vids[:3])
         for i, path in enumerate(vids[:3], 1):
-            await update_status(status_msg, f"📤 Đang gửi video ({i}/{len(vids[:3])})...")
+            await update_status(status_msg, t(user_id, "sending_video_multi", i=i, total=total))
             await send_video(message, path, cap_src)
         if not imgs and not vids:
-            raise RuntimeError("Không tải được nội dung nào.")
+            raise RuntimeError(t(user_id, "no_media"))
         await status_msg.delete()
 
     except Exception as e:
         log.exception("tải lỗi: %s", url)
-        await update_status(status_msg, f"❌ Thất bại: {e}")
+        await update_status(status_msg, t(user_id, "failed", e=e))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ----------------------------------------------------------------- handlers --
-HELP_TEXT = (
-    "🎬 *TikTokDown*\n"
-    "Gửi link *TikTok / Facebook / Reels / Instagram / Threads* để chọn tải:\n"
-    "• 🎬 Video không watermark\n"
-    "• 🖼 Ảnh / Album ảnh\n"
-    "• 🎵 Nhạc MP3 (hỗ trợ mọi nền tảng)\n"
-    "• 📸 Live Photo (ảnh + MOV không nén, gắn UUID)\n\n"
-    "*Danh sách lệnh:*\n"
-    "/start — Mở menu chính\n"
-    "/help — Xem hướng dẫn\n"
-    "/audio `<link>` — Tải nhanh nhạc MP3\n"
-    "/live `<link>` — Tải Live Photo chuẩn iOS\n\n"
-    f"📦 Giới hạn file: {MAX_MB}MB (giới hạn Telegram)."
-)
-
-
 async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "🌐 Vui lòng chọn ngôn ngữ / Please choose your language:",
+        reply_markup=language_keyboard(),
+    )
+
+
+async def cmd_help(update: Update, _: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id if update.effective_user else None
     kb = [
-        [InlineKeyboardButton("📖 Hướng dẫn", callback_data="sys:help")],
+        [InlineKeyboardButton(t(uid, "btn_lang"), callback_data="sys:lang")],
     ]
     await update.effective_message.reply_text(
-        HELP_TEXT, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb),
+        t(uid, "help"),
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(kb),
     )
 
 
@@ -680,38 +640,31 @@ async def cmd_status(update: Update, _: ContextTypes.DEFAULT_TYPE):
     has_cookies = "✅ Đã cấu hình" if (COOKIES and os.path.isfile(COOKIES)) else "❌ Chưa có"
     has_proxy = "✅ Đã cấu hình" if PROXY else "❌ Không dùng"
     has_loading = "✅ Có" if os.path.isfile(LOADING_IMG) else "❌ Chưa upload"
-    has_exiftool = "✅ Có" if shutil.which("exiftool") else "❌ Chưa cài"
     text = (
         "📊 *Trạng thái TikTokDown (Admin)*\n"
         f"• Uptime: `{up}`\n"
         f"• Giới hạn file: `{MAX_MB} MB`\n"
         f"• Ảnh chờ (`loading.JPG`): {has_loading}\n"
-        f"• ExifTool (Live Photo JPG): {has_exiftool}\n"
         f"• Cookies (IG/FB): {has_cookies}\n"
         f"• Proxy: {has_proxy}\n"
         f"• Cobalt API: `{COBALT_API}`\n"
-        f"• Link đang nhớ: `{len(URL_CACHE)}`"
+        f"• Link đang nhớ: `{len(URL_CACHE)}`\n"
+        f"• User đã chọn ngôn ngữ: `{len(USER_LANG)}`"
     )
     await update.effective_message.reply_text(text, parse_mode="Markdown")
 
 
 async def cmd_audio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id if update.effective_user else None
     if not ctx.args:
-        await update.effective_message.reply_text("Cú pháp: `/audio <link>`", parse_mode="Markdown")
+        await update.effective_message.reply_text(t(uid, "audio_usage"), parse_mode="Markdown")
         return
-    msg = await update.effective_message.reply_text("⏳ Đang xử lý...")
-    await process_media(update.effective_message, ctx.args[0], "audio", msg, ctx.bot.username)
-
-
-async def cmd_live(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not ctx.args:
-        await update.effective_message.reply_text("Cú pháp: `/live <link>`", parse_mode="Markdown")
-        return
-    msg = await update.effective_message.reply_text("⏳ Đang xử lý...")
-    await process_media(update.effective_message, ctx.args[0], "live", msg, ctx.bot.username)
+    msg = await update.effective_message.reply_text(t(uid, "processing", mode="audio"))
+    await process_media(update.effective_message, ctx.args[0], "audio", msg, ctx.bot.username, uid)
 
 
 async def handle_link(update: Update, _: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id if update.effective_user else None
     text = update.effective_message.text or ""
     urls = URL_RE.findall(text)
     if not urls:
@@ -727,12 +680,12 @@ async def handle_link(update: Update, _: ContextTypes.DEFAULT_TYPE):
         with open(LOADING_IMG, "rb") as f:
             status = await update.effective_message.reply_photo(
                 photo=f,
-                caption="⏳ Đang kiểm tra nội dung...",
+                caption=t(user_id, "checking"),
                 reply_to_message_id=update.effective_message.message_id,
             )
     else:
         status = await update.effective_message.reply_text(
-            "⏳ Đang kiểm tra nội dung...",
+            t(user_id, "checking"),
             reply_to_message_id=update.effective_message.message_id,
         )
 
@@ -748,25 +701,53 @@ async def handle_link(update: Update, _: ContextTypes.DEFAULT_TYPE):
             log.warning("Không lấy trước được thông tin TikTok: %s", e)
 
     kb = []
-    if img_count > 0:
-        kb.append([InlineKeyboardButton(f"VideoGallery ({img_count})", callback_data=f"dl:auto:{uid}")])
-        kb.append([InlineKeyboardButton("Photos", callback_data=f"dl:image:{uid}")])
-    elif has_video:
-        kb.append([InlineKeyboardButton("Video", callback_data=f"dl:video:{uid}")])
+    if platform == "tiktok":
+        if img_count > 0:
+            kb.append([InlineKeyboardButton(t(user_id, "btn_gallery", n=img_count), callback_data=f"dl:auto:{uid}")])
+            kb.append([InlineKeyboardButton(t(user_id, "btn_photos"), callback_data=f"dl:image:{uid}")])
+        elif has_video:
+            kb.append([InlineKeyboardButton(t(user_id, "btn_video"), callback_data=f"dl:video:{uid}")])
+    else:
+        kb.append([InlineKeyboardButton(t(user_id, "btn_video"), callback_data=f"dl:video:{uid}")])
+        kb.append([InlineKeyboardButton(t(user_id, "btn_photos"), callback_data=f"dl:image:{uid}")])
 
-    kb.append([InlineKeyboardButton("Audio (MP3)", callback_data=f"dl:audio:{uid}")])
-    kb.append([InlineKeyboardButton("Live Photo (iOS)", callback_data=f"dl:live:{uid}")])
+    kb.append([InlineKeyboardButton(t(user_id, "btn_audio"), callback_data=f"dl:audio:{uid}")])
 
-    await update_status(status, "Choose download variant", reply_markup=InlineKeyboardMarkup(kb))
+    await update_status(status, t(user_id, "choose_variant"), reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    user_id = query.from_user.id if query.from_user else None
     data = query.data or ""
 
+    if data.startswith("lang:"):
+        lang_code = data.split(":", 1)[1]
+        if lang_code in ("vi", "en") and user_id:
+            USER_LANG[user_id] = lang_code
+        await query.answer(t(user_id, "lang_saved"))
+        kb = [
+            [InlineKeyboardButton(t(user_id, "btn_help"), callback_data="sys:help")],
+            [InlineKeyboardButton(t(user_id, "btn_lang"), callback_data="sys:lang")],
+        ]
+        await query.message.edit_text(
+            t(user_id, "help"),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
+
+    await query.answer()
+
+    if data == "sys:lang":
+        await query.message.edit_text(
+            "🌐 Vui lòng chọn ngôn ngữ / Please choose your language:",
+            reply_markup=language_keyboard(),
+        )
+        return
+
     if data == "sys:help":
-        await query.message.reply_text(HELP_TEXT, parse_mode="Markdown")
+        await query.message.reply_text(t(user_id, "help"), parse_mode="Markdown")
         return
 
     if data.startswith("dl:"):
@@ -776,11 +757,11 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _, mode, uid = parts
         url = URL_CACHE.get(uid)
         if not url:
-            await update_status(query.message, "⚠️ Link đã hết hạn, bạn gửi lại link giúp mình nhé.")
+            await update_status(query.message, t(user_id, "expired"))
             return
-        await update_status(query.message, f"⏳ Đang xử lý ({mode})...")
+        await update_status(query.message, t(user_id, "processing", mode=mode))
         await query.message.chat.send_action(ChatAction.TYPING)
-        await process_media(query.message, url, mode, query.message, ctx.bot.username)
+        await process_media(query.message, url, mode, query.message, ctx.bot.username, user_id)
 
 
 async def on_error(update, context):
@@ -797,10 +778,9 @@ def main():
 
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("audio", cmd_audio))
-    app.add_handler(CommandHandler("live", cmd_live))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
     app.add_error_handler(on_error)
