@@ -1,840 +1,338 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TikTokDown — Tải video/ảnh/nhạc TikTok / Facebook / Reels / Instagram / Threads.
-Tính năng:
-- Chọn ngôn ngữ 🇻🇳 Tiếng Việt / 🇺🇸 English ngay khi bắt đầu (/start)
-- Reply tin nhắn riêng dưới video/ảnh TikTok: <blockquote>@username + caption</blockquote> + Country: ...
-- HTTP Health Server (GET + HEAD) cho Render & UptimeRobot
-- Ảnh chờ loading.JPG + Menu nút bấm xếp dọc giống TikArchive
-- Caption Source ❖ Via (bấm được)
-- Tối ưu URL Instagram + Cobalt API (20s) + fallback yt-dlp
-- Đầy đủ lựa chọn Video / VideoGallery / Photos / Audio (MP3)
-- Lệnh /status chỉ Admin (5086977961) mới dùng được, ẩn khỏi menu /start
+tt_follow_tracker.py — Theo dõi follower / following / tim của tài khoản TikTok
+theo thời gian thực (polling), in delta tăng/giảm mỗi vòng, ghi log CSV.
+
+Nguồn dữ liệu (tự động fallback):
+  1) tikwm.com API      -> /api/user/info?unique_id=<user>
+  2) TikTok web HTML    -> https://www.tiktok.com/@<user>?lang=en (JSON nhúng)
+
+Cách dùng:
+  python tt_follow_tracker.py @username
+  python tt_follow_tracker.py @user1 @user2 -i 15 --csv follow.log.csv
+  python tt_follow_tracker.py 6740000000000000000 -i 10
+  # bắn cảnh báo về Telegram khi follow tăng/giảm:
+  TG_BOT_TOKEN=123:abc TG_CHAT_ID=123456 python tt_follow_tracker.py @user -i 20
+  python tt_follow_tracker.py @user -i 20 --tg-token 123:abc --tg-chat 123456 --min-alert 5
 """
+
+import argparse
+import csv
+import json
 import os
 import re
 import sys
-import glob
-import html
 import time
-import uuid
-import shutil
-import logging
-import tempfile
-import threading
-import subprocess
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import urllib.parse
+import urllib.request
+from datetime import datetime
 
-import requests
-from telegram import (
-    Update,
-    InputMediaPhoto,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-)
-from telegram.constants import ChatAction
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    CallbackQueryHandler,
-    ContextTypes,
-    MessageHandler,
-    filters,
-)
+UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+      "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
 
-# ---------------------------------------------------------------- cấu hình ---
-TOKEN = os.getenv("BOT_TOKEN") or (sys.argv[1] if len(sys.argv) > 1 else "")
-OWNER_ID = int(os.getenv("OWNER_ID", "5086977961"))
-MAX_MB = 49
-TIKTOK_API = "https://www.tikwm.com/api/"
-COBALT_API = os.getenv("COBALT_API", "https://api.cobalt.tools/")
-PROXY = os.getenv("PROXY")
-COOKIES = os.getenv("IG_COOKIES")
-LOADING_IMG = "loading.JPG"
-START_TIME = time.time()
-
-URL_RE = re.compile(r"https?://\S+", re.I)
-TIKTOK_HOSTS = ("tiktok.com", "vm.tiktok", "vt.tiktok", "douyin.com")
-FACEBOOK_HOSTS = ("facebook.com", "fb.watch", "fb.com", "fb.gg")
-INSTA_HOSTS = ("instagram.com", "instagr.am")
-THREADS_HOSTS = ("threads.net", "threads.com")
-IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")
-
-COUNTRY_NAMES = {
-    "VN": "Viet Nam", "US": "United States", "JP": "Japan", "KR": "South Korea",
-    "CN": "China", "TW": "Taiwan", "HK": "Hong Kong", "TH": "Thailand",
-    "ID": "Indonesia", "MY": "Malaysia", "SG": "Singapore", "PH": "Philippines",
-    "GB": "United Kingdom", "FR": "France", "DE": "Germany", "RU": "Russia",
-    "AU": "Australia", "CA": "Canada", "BR": "Brazil", "IN": "India",
-}
-
-logging.basicConfig(
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    level=logging.INFO,
-)
-log = logging.getLogger("tiktokdown")
-
-URL_CACHE: dict[str, str] = {}
-USER_LANG: dict[int, str] = {}  # Lưu ngôn ngữ theo user_id: 'vi' hoặc 'en'
-
-# --------------------------------------------------------------- ngôn ngữ ----
-TEXTS = {
-    "vi": {
-        "help": (
-            "🎬 *TikTokDown*\n"
-            "Gửi link *TikTok / Facebook / Reels / Instagram / Threads* để chọn tải:\n"
-            "• 🎬 Video không watermark\n"
-            "• 🖼 Ảnh / Album ảnh\n"
-            "• 🎵 Nhạc MP3 (hỗ trợ mọi nền tảng)\n\n"
-            "*Danh sách lệnh:*\n"
-            "/start — Chọn ngôn ngữ & mở menu chính\n"
-            "/help — Xem hướng dẫn\n"
-            "/audio `<link>` — Tải nhanh nhạc MP3\n\n"
-            f"📦 Giới hạn file: {MAX_MB}MB (giới hạn Telegram)."
-        ),
-        "btn_help": "📖 Hướng dẫn",
-        "btn_lang": "🌐 Đổi ngôn ngữ",
-        "btn_photos": "Photos (Ảnh)",
-        "btn_video": "Video",
-        "btn_gallery": "VideoGallery ({n} ảnh + nhạc)",
-        "btn_audio": "Audio (MP3)",
-        "choose_variant": "Chọn định dạng muốn tải:",
-        "checking": "⏳ Đang kiểm tra nội dung...",
-        "processing": "⏳ Đang xử lý ({mode})...",
-        "extracting_audio": "🎵 Đang tách nhạc MP3...",
-        "sending_video": "📤 Đang gửi video...",
-        "sending_video_multi": "📤 Đang gửi video ({i}/{total})...",
-        "sending_images": "📤 Đang gửi {n} ảnh...",
-        "unsupported": "❌ Link không thuộc TikTok / Facebook / Reels / Instagram / Threads.",
-        "expired": "⚠️ Link đã hết hạn, bạn gửi lại link giúp mình nhé.",
-        "audio_usage": "Cú pháp: `/audio <link>`",
-        "no_video_audio": "Không tìm thấy video để tách nhạc.",
-        "no_image_tiktok": "Link này là video, không phải bài đăng ảnh.",
-        "no_video_tiktok": "Không tìm thấy video nào.",
-        "no_image": "Không tìm thấy ảnh nào trong link này.",
-        "no_video": "Không tìm thấy video nào trong link này.",
-        "no_media": "Không tải được nội dung nào.",
-        "failed": "❌ Thất bại: {e}",
-        "lang_saved": "✅ Đã chuyển sang Tiếng Việt!",
-    },
-    "en": {
-        "help": (
-            "🎬 *TikTokDown*\n"
-            "Send a *TikTok / Facebook / Reels / Instagram / Threads* link to download:\n"
-            "• 🎬 Video without watermark\n"
-            "• 🖼 Photos / Photo Album\n"
-            "• 🎵 Audio MP3 (all platforms supported)\n\n"
-            "*Commands:*\n"
-            "/start — Choose language & main menu\n"
-            "/help — Show instructions\n"
-            "/audio `<link>` — Quick download MP3 audio\n\n"
-            f"📦 File size limit: {MAX_MB}MB (Telegram limit)."
-        ),
-        "btn_help": "📖 Instructions",
-        "btn_lang": "🌐 Change language",
-        "btn_photos": "Photos",
-        "btn_video": "Video",
-        "btn_gallery": "VideoGallery ({n} photos + audio)",
-        "btn_audio": "Audio (MP3)",
-        "choose_variant": "Choose download variant:",
-        "checking": "⏳ Checking media...",
-        "processing": "⏳ Processing ({mode})...",
-        "extracting_audio": "🎵 Extracting MP3 audio...",
-        "sending_video": "📤 Sending video...",
-        "sending_video_multi": "📤 Sending video ({i}/{total})...",
-        "sending_images": "📤 Sending {n} photos...",
-        "unsupported": "❌ Unsupported link. Please send TikTok / Facebook / Reels / Instagram / Threads.",
-        "expired": "⚠️ Link expired, please send the link again.",
-        "audio_usage": "Usage: `/audio <link>`",
-        "no_video_audio": "No video found to extract audio.",
-        "no_image_tiktok": "This link is a video, not a photo post.",
-        "no_video_tiktok": "No video found.",
-        "no_image": "No photos found in this link.",
-        "no_video": "No videos found in this link.",
-        "no_media": "No media could be downloaded.",
-        "failed": "❌ Failed: {e}",
-        "lang_saved": "✅ Language set to English!",
-    },
-}
+TIKWM_HOSTS = [
+    "https://www.tikwm.com/api/user/info?unique_id={}",
+    "https://tikwm.com/api/user/info?unique_id={}",
+]
 
 
-def get_lang(user_id: int | None) -> str:
-    if user_id and user_id in USER_LANG:
-        return USER_LANG[user_id]
-    return "vi"
+class C:
+    """Màu ANSI, tự tắt khi không phải TTY."""
+    on = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+    G = "\033[92m" if on else ""
+    R = "\033[91m" if on else ""
+    Y = "\033[93m" if on else ""
+    B = "\033[96m" if on else ""
+    D = "\033[90m" if on else ""
+    BOLD = "\033[1m" if on else ""
+    X = "\033[0m" if on else ""
 
 
-def t(user_id: int | None, key: str, **kwargs) -> str:
-    lang = get_lang(user_id)
-    text = TEXTS.get(lang, TEXTS["vi"]).get(key, key)
-    return text.format(**kwargs) if kwargs else text
+def http_get(url, timeout=12, retries=2):
+    last = None
+    for _ in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": UA,
+                "Accept": "application/json,text/html,*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+            })
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read().decode("utf-8", "replace")
+        except Exception as e:  # noqa: BLE001
+            last = e
+            time.sleep(0.8)
+    raise last if last else RuntimeError("http_get failed")
 
 
-def language_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🇻🇳 Tiếng Việt", callback_data="lang:vi"),
-            InlineKeyboardButton("🇺🇸 English", callback_data="lang:en"),
-        ]
-    ])
+def to_int(x):
+    try:
+        return int(x)
+    except Exception:  # noqa: BLE001
+        return None
 
 
-# -------------------------------------------- Web Server cho Render & Uptime --
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"TikTokDown is running!")
-
-    def do_HEAD(self):
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain; charset=utf-8")
-        self.end_headers()
-
-    def log_message(self, format, *args):
-        return
-
-
-def run_health_server():
-    port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-    log.info("Health server đang lắng nghe ở port %s", port)
-    server.serve_forever()
-
-
-# --------------------------------------------------------------- tiện ích -----
-def is_admin(update: Update) -> bool:
-    user = update.effective_user
-    return bool(user and user.id == OWNER_ID)
-
-
-def detect_platform(url: str) -> str | None:
-    low = url.lower()
-    for h in TIKTOK_HOSTS:
-        if h in low:
-            return "tiktok"
-    for h in FACEBOOK_HOSTS:
-        if h in low:
-            return "facebook"
-    for h in INSTA_HOSTS:
-        if h in low:
-            return "instagram"
-    for h in THREADS_HOSTS:
-        if h in low:
-            return "threads"
+# ---------- nguồn 1: tikwm ----------
+def fetch_tikwm(uid):
+    for tpl in TIKWM_HOSTS:
+        try:
+            raw = http_get(tpl.format(urllib.parse.quote(uid, safe="")))
+            j = json.loads(raw)
+            if j.get("code") not in (0, None):
+                continue
+            d = j.get("data") or {}
+            st = d.get("stats") or d
+            fol = to_int(st.get("followerCount"))
+            if fol is None:
+                continue
+            return {
+                "source": "tikwm",
+                "nickname": d.get("nickname") or "",
+                "followers": fol,
+                "following": to_int(st.get("followingCount")) or 0,
+                "hearts": to_int(st.get("heartCount")) or 0,
+                "videos": to_int(st.get("videoCount")) or 0,
+                "verified": bool(d.get("verified")),
+            }
+        except Exception:  # noqa: BLE001
+            continue
     return None
 
 
-def clean_instagram_url(url: str) -> str:
-    """Loại bỏ tham số rác (?igsh=..., ?utm_source=...) và chuẩn hóa /reels/ -> /reel/."""
-    if any(h in url.lower() for h in INSTA_HOSTS):
-        base = url.split("?", 1)[0].split("#", 1)[0]
-        base = base.replace("/reels/", "/reel/")
-        return base
-    return url
+# ---------- nguồn 2: HTML profile ----------
+RE_FOL = re.compile(r'"followerCount"\s*:\s*(\d+)')
+RE_FNG = re.compile(r'"followingCount"\s*:\s*(\d+)')
+RE_HRT = re.compile(r'"heartCount"\s*:\s*(\d+)')
+RE_VID = re.compile(r'"videoCount"\s*:\s*(\d+)')
+RE_NICK = re.compile(r'"nickname"\s*:\s*"([^"]*)"')
 
 
-def cache_url(url: str) -> str:
-    uid = uuid.uuid4().hex[:10]
-    if len(URL_CACHE) > 500:
-        URL_CACHE.clear()
-    URL_CACHE[uid] = url
-    return uid
-
-
-def format_uptime(seconds: float) -> str:
-    s = int(seconds)
-    d, s = divmod(s, 86400)
-    h, s = divmod(s, 3600)
-    m, s = divmod(s, 60)
-    parts = []
-    if d:
-        parts.append(f"{d}d")
-    if h:
-        parts.append(f"{h}h")
-    if m:
-        parts.append(f"{m}m")
-    parts.append(f"{s}s")
-    return " ".join(parts)
-
-
-def country_name(code: str) -> str:
-    if not code:
-        return "Unknown"
-    c = code.upper()
-    return COUNTRY_NAMES.get(c, c)
-
-
-def make_source_caption(url: str, bot_username: str = "", extra: str = "") -> str:
-    safe_url = html.escape(url, quote=True)
-    via_url = f"https://t.me/{bot_username}" if bot_username else safe_url
-    src_line = f'<a href="{safe_url}">Source</a> ❖ <a href="{via_url}">Via</a>'
-    if extra:
-        safe_extra = html.escape(extra)
-        return f"{safe_extra}\n\n{src_line}"
-    return src_line
-
-
-async def send_tiktok_info_reply(reply_to_msg, info: dict):
-    """Reply giống TikArchive: blockquote (@user + caption) và Country: ..."""
-    if not reply_to_msg:
-        return
-    username = f"@{html.escape(info['author_id'])}" if info.get("author_id") else ""
-    title = html.escape(info.get("title") or "")
-    quote_lines = [line for line in (username, title) if line]
-    if quote_lines:
-        body = f"<blockquote>{chr(10).join(quote_lines)}</blockquote>\n"
+def fetch_html(uid):
+    name = uid.lstrip("@")
+    if name.isdigit():
+        url = "https://www.tiktok.com/embed/@_/{}".format(name)
     else:
-        body = ""
-    c_name = html.escape(country_name(info.get("region", "")))
-    text = f"{body}Country: {c_name}"
-    await reply_to_msg.reply_text(
-        text=text,
-        parse_mode="HTML",
-        disable_web_page_preview=True,
-    )
-
-
-async def update_status(msg, text: str, reply_markup=None):
-    if msg.photo:
-        await msg.edit_caption(caption=text, reply_markup=reply_markup)
-    else:
-        await msg.edit_text(text=text, reply_markup=reply_markup)
-
-
-# ------------------------------------------------------- TikTok qua tikwm ----
-def tiktok_via_tikwm(url: str) -> dict:
-    r = requests.get(
-        TIKTOK_API,
-        params={"url": url, "hd": 1},
-        timeout=30,
-        proxies={"http": PROXY, "https": PROXY} if PROXY else None,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        },
-    )
-    r.raise_for_status()
-    data = r.json()
-    if data.get("code") != 0 or not data.get("data"):
-        raise RuntimeError(f"tikwm: {data.get('msg', 'unknown error')}")
-    d = data["data"]
-    author_obj = d.get("author") if isinstance(d.get("author"), dict) else {}
-    author_name = author_obj.get("nickname", "")
-    author_id = author_obj.get("unique_id", "")
-
-    return {
-        "video": d.get("hdplay") or d.get("play") or d.get("wmplay"),
-        "music": d.get("music"),
-        "images": d.get("images") or [],
-        "title": (d.get("title") or "")[:900],
-        "author": author_name,
-        "author_id": author_id,
-        "region": (d.get("region") or "").upper(),
-    }
-
-
-def download_to(path: str, url: str):
-    proxies = {"http": PROXY, "https": PROXY} if PROXY else None
-    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    header_sets = [
-        {"User-Agent": ua, "Referer": "https://www.tiktok.com/"},
-        {"User-Agent": ua},
-    ]
-    last_err = None
-    for headers in header_sets:
-        try:
-            with requests.get(
-                url,
-                stream=True,
-                timeout=60,
-                proxies=proxies,
-                headers=headers,
-            ) as r:
-                r.raise_for_status()
-                with open(path, "wb") as f:
-                    for chunk in r.iter_content(1 << 16):
-                        f.write(chunk)
-                return
-        except requests.HTTPError as e:
-            last_err = e
-            continue
-    if last_err:
-        raise last_err
-
-
-# ------------------------------------ FB / Reels / IG / Threads qua Cobalt ---
-def download_via_cobalt(url: str, outdir: str) -> list[str]:
-    url = clean_instagram_url(url)
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    }
-    payload = {
-        "url": url,
-        "videoQuality": "1080",
-        "filenameStyle": "basic",
-    }
-    r = requests.post(
-        COBALT_API,
-        json=payload,
-        headers=headers,
-        timeout=20,
-        proxies={"http": PROXY, "https": PROXY} if PROXY else None,
-    )
-    r.raise_for_status()
-    data = r.json()
-
-    status = data.get("status")
-    files = []
-    if status in ("tunnel", "redirect") and data.get("url"):
-        dl_url = data["url"]
-        ext = ".jpg" if any(e in dl_url.lower() for e in (".jpg", ".jpeg", ".png", ".webp")) else ".mp4"
-        path = os.path.join(outdir, f"cobalt_media{ext}")
-        download_to(path, dl_url)
-        files.append(path)
-    elif status == "picker" and data.get("picker"):
-        for idx, item in enumerate(data["picker"][:20]):
-            item_url = item.get("url")
-            if not item_url:
-                continue
-            ext = ".jpg" if item.get("type") == "photo" else ".mp4"
-            path = os.path.join(outdir, f"cobalt_{idx:02d}{ext}")
-            download_to(path, item_url)
-            files.append(path)
-    else:
-        raise RuntimeError(f"cobalt: {data.get('error', {}).get('code', 'unknown error')}")
-    return files
-
-
-# ----------------------------------------------------- fallback qua yt-dlp ---
-def download_with_ytdlp(url: str, outdir: str, playlist: bool = False) -> list[str]:
-    url = clean_instagram_url(url)
-    out_tpl = os.path.join(outdir, "%(id).60s_%(autonumber)02d.%(ext)s")
-    cmd = [
-        sys.executable, "-m", "yt_dlp",
-        "-f", "best[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/best",
-        "--no-warnings",
-        "--ignore-errors",
-        "--max-filesize", f"{MAX_MB}M",
-        "--merge-output-format", "mp4",
-        "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "-o", out_tpl,
-    ]
-    cmd += ["--yes-playlist"] if playlist else ["--no-playlist"]
-    if COOKIES and os.path.isfile(COOKIES):
-        cmd += ["--cookies", COOKIES]
-    if PROXY:
-        cmd += ["--proxy", PROXY]
-    cmd.append(url)
-
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-    files = sorted(
-        glob.glob(os.path.join(outdir, "*")),
-        key=os.path.getmtime,
-    )
-    if not files:
-        err = (proc.stderr or proc.stdout or "").strip().splitlines()
-        tail = err[-1] if err else "unknown error"
-        raise RuntimeError(f"yt-dlp: {tail[:300]}")
-    return files
-
-
-# ---------------------------------------------- Audio extractor (ffmpeg) -----
-def extract_mp3_from_video(video_path: str, out_dir: str) -> str:
-    mp3_path = os.path.join(out_dir, "audio.mp3")
-    cmd = [
-        "ffmpeg", "-y", "-i", video_path,
-        "-vn", "-acodec", "libmp3lame", "-q:a", "4",
-        mp3_path,
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if proc.returncode or not os.path.isfile(mp3_path):
-        raise RuntimeError("Could not extract MP3 audio from this video.")
-    return mp3_path
-
-
-# -------------------------------------------------------------- gửi Telegram --
-def split_files(paths: list[str]) -> tuple[list[str], list[str]]:
-    imgs = [p for p in paths if p.lower().endswith(IMG_EXT)]
-    vids = [p for p in paths if p not in imgs]
-    return imgs, vids
-
-
-async def send_album(message, images: list[str], caption: str):
-    last_msg = None
-    for i in range(0, len(images), 10):
-        group = images[i:i + 10]
-        media = []
-        opened = []
-        try:
-            for j, p in enumerate(group):
-                f = open(p, "rb")
-                opened.append(f)
-                media.append(
-                    InputMediaPhoto(
-                        f,
-                        caption=caption[:1024] if (i == 0 and j == 0) else None,
-                        parse_mode="HTML" if (i == 0 and j == 0) else None,
-                    )
-                )
-            msgs = await message.reply_media_group(
-                media=media, read_timeout=120, write_timeout=120, connect_timeout=60
-            )
-            if last_msg is None and msgs:
-                last_msg = msgs[0]
-        finally:
-            for f in opened:
-                f.close()
-    return last_msg
-
-
-async def send_video(message, path: str, caption: str):
-    size = os.path.getsize(path)
-    if size > MAX_MB * 1024 * 1024:
-        raise RuntimeError(f"File too large ({size // (1024 * 1024)}MB > {MAX_MB}MB)")
-    with open(path, "rb") as f:
-        return await message.reply_video(
-            video=f,
-            caption=caption[:1024],
-            parse_mode="HTML",
-            supports_streaming=True,
-            read_timeout=120,
-            write_timeout=120,
-            connect_timeout=60,
-        )
-
-
-# ----------------------------------------------------------------- xử lý tải --
-async def process_media(message, url: str, mode: str, status_msg, bot_username: str = "", user_id: int | None = None):
-    platform = detect_platform(url)
-    if not platform:
-        await update_status(status_msg, t(user_id, "unsupported"))
-        return
-
-    tmp = tempfile.mkdtemp(prefix="td_")
+        url = "https://www.tiktok.com/@{}?lang=en".format(urllib.parse.quote(name, safe=""))
     try:
-        cap_src = make_source_caption(url, bot_username)
+        html = http_get(url, timeout=15, retries=1)
+    except Exception:  # noqa: BLE001
+        return None
+    m = RE_FOL.search(html)
+    if not m:
+        return None
 
-        # ---- Chế độ Audio (MP3) ----
-        if mode == "audio":
-            await update_status(status_msg, t(user_id, "extracting_audio"))
-            if platform == "tiktok":
-                info = tiktok_via_tikwm(url)
-                if info.get("music"):
-                    path = os.path.join(tmp, "audio.mp3")
-                    download_to(path, info["music"])
-                    with open(path, "rb") as f:
-                        sent = await message.reply_audio(
-                            audio=f,
-                            title=f"{info['author'] or 'tiktok'}_audio.mp3",
-                            caption=cap_src,
-                            parse_mode="HTML",
-                        )
-                    await send_tiktok_info_reply(sent, info)
-                    await status_msg.delete()
-                    return
+    def grab(rx):
+        mm = rx.search(html)
+        return int(mm.group(1)) if mm else 0
 
-            try:
-                files = download_via_cobalt(url, tmp)
-            except Exception as e:
-                log.warning("cobalt fail (%s), fallback yt-dlp", e)
-                files = download_with_ytdlp(url, tmp)
-            _, vids = split_files(files)
-            if not vids:
-                raise RuntimeError(t(user_id, "no_video_audio"))
-            mp3 = extract_mp3_from_video(vids[0], tmp)
-            with open(mp3, "rb") as f:
-                await message.reply_audio(
-                    audio=f,
-                    title=f"{platform}_audio.mp3",
-                    caption=cap_src,
-                    parse_mode="HTML",
-                )
-            await status_msg.delete()
-            return
+    nm = RE_NICK.search(html)
+    return {
+        "source": "html",
+        "nickname": nm.group(1) if nm else "",
+        "followers": int(m.group(1)),
+        "following": grab(RE_FNG),
+        "hearts": grab(RE_HRT),
+        "videos": grab(RE_VID),
+        "verified": '"verified":true' in html,
+    }
 
-        # ---- Chế độ Video / Ảnh / VideoGallery cho TikTok ----
-        if platform == "tiktok":
-            try:
-                info = tiktok_via_tikwm(url)
 
-                if mode == "image":
-                    if not info["images"]:
-                        raise RuntimeError(t(user_id, "no_image_tiktok"))
-                    await update_status(status_msg, t(user_id, "sending_images", n=len(info["images"])))
-                    paths = []
-                    for idx, iu in enumerate(info["images"][:30]):
-                        p = os.path.join(tmp, f"img_{idx:02d}.jpg")
-                        download_to(p, iu)
-                        paths.append(p)
-                    sent = await send_album(message, paths, cap_src)
-                    await send_tiktok_info_reply(sent, info)
-                    await status_msg.delete()
-                    return
+def fetch(uid):
+    r = fetch_tikwm(uid)
+    if r:
+        return r
+    return fetch_html(uid)
 
-                if mode == "auto" and info["images"]:
-                    await update_status(status_msg, t(user_id, "sending_images", n=len(info["images"])))
-                    paths = []
-                    for idx, iu in enumerate(info["images"][:30]):
-                        p = os.path.join(tmp, f"img_{idx:02d}.jpg")
-                        download_to(p, iu)
-                        paths.append(p)
-                    sent = await send_album(message, paths, cap_src)
-                    await send_tiktok_info_reply(sent, info)
-                    if info.get("music"):
-                        mp3 = os.path.join(tmp, "audio.mp3")
-                        download_to(mp3, info["music"])
-                        with open(mp3, "rb") as f:
-                            await message.reply_audio(
-                                audio=f, title="tiktok_audio.mp3", caption=cap_src, parse_mode="HTML",
-                            )
-                    await status_msg.delete()
-                    return
 
-                if not info.get("video"):
-                    raise RuntimeError(t(user_id, "no_video_tiktok"))
-                path = os.path.join(tmp, "tiktok.mp4")
-                download_to(path, info["video"])
-                await update_status(status_msg, t(user_id, "sending_video"))
-                sent = await send_video(message, path, cap_src)
-                await send_tiktok_info_reply(sent, info)
-                await status_msg.delete()
-                return
+def fmt_delta(d):
+    if not d:
+        return " 0"
+    if d > 0:
+        return "{}+{}{}".format(C.G, d, C.X)
+    return "{}{}{}".format(C.R, d, C.X)
 
-            except Exception as e:
-                if mode == "image":
-                    raise
-                log.warning("tikwm fail (%s), fallback yt-dlp", e)
-                files = download_with_ytdlp(url, tmp)
-                imgs, vids = split_files(files)
-                if imgs and mode in ("auto", "image"):
-                    await send_album(message, imgs, cap_src)
-                if vids and mode in ("auto", "video"):
-                    await update_status(status_msg, t(user_id, "sending_video"))
-                    await send_video(message, vids[0], cap_src)
-                await status_msg.delete()
-                return
 
-        # ---- Facebook / Reels / Instagram / Threads ----
+def fmt_k(n):
+    if n is None:
+        return "?"
+    if n >= 1_000_000:
+        return "{:.2f}M".format(n / 1_000_000)
+    if n >= 1_000:
+        return "{:.1f}K".format(n / 1000)
+    return str(n)
+
+
+def beep():
+    try:
+        sys.stdout.write("\a")
+        sys.stdout.flush()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---------- Telegram alert ----------
+def tg_send(token, chat_id, text, timeout=10):
+    """Gửi tin nhắn Telegram qua Bot API (urllib, không cần thư viện ngoài)."""
+    url = "https://api.telegram.org/bot{}/sendMessage".format(token)
+    data = urllib.parse.urlencode({
+        "chat_id": str(chat_id),
+        "text": text,
+        "disable_web_page_preview": "true",
+    }).encode()
+    for attempt in range(3):
         try:
-            files = download_via_cobalt(url, tmp)
-        except Exception as e:
-            log.warning("cobalt fail (%s), fallback yt-dlp", e)
-            files = download_with_ytdlp(url, tmp, playlist=True)
-
-        imgs, vids = split_files(files)
-
-        if mode == "image":
-            if not imgs:
-                raise RuntimeError(t(user_id, "no_image"))
-            await send_album(message, imgs, cap_src)
-            await status_msg.delete()
-            return
-
-        if mode == "video":
-            if not vids:
-                raise RuntimeError(t(user_id, "no_video"))
-            total = len(vids[:3])
-            for i, path in enumerate(vids[:3], 1):
-                await update_status(status_msg, t(user_id, "sending_video_multi", i=i, total=total))
-                await send_video(message, path, cap_src)
-            await status_msg.delete()
-            return
-
-        if imgs:
-            await send_album(message, imgs, cap_src)
-        total = len(vids[:3])
-        for i, path in enumerate(vids[:3], 1):
-            await update_status(status_msg, t(user_id, "sending_video_multi", i=i, total=total))
-            await send_video(message, path, cap_src)
-        if not imgs and not vids:
-            raise RuntimeError(t(user_id, "no_media"))
-        await status_msg.delete()
-
-    except Exception as e:
-        log.exception("tải lỗi: %s", url)
-        await update_status(status_msg, t(user_id, "failed", e=e))
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+            req = urllib.request.Request(url, data=data, headers={
+                "User-Agent": UA,
+                "Content-Type": "application/x-www-form-urlencoded",
+            })
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = r.read().decode("utf-8", "replace")
+            try:
+                return bool(json.loads(body).get("ok"))
+            except Exception:  # noqa: BLE001
+                return True
+        except Exception:  # noqa: BLE001
+            time.sleep(1.5 * (attempt + 1))
+    return False
 
 
-# ----------------------------------------------------------------- handlers --
-async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE):
-    await update.effective_message.reply_text(
-        "🌐 Vui lòng chọn ngôn ngữ / Please choose your language:",
-        reply_markup=language_keyboard(),
-    )
+def fmt_num(n):
+    """3029 -> 3.029 (dấu chấm ngăn nghìn)."""
+    try:
+        return "{:,}".format(int(n)).replace(",", ".")
+    except Exception:  # noqa: BLE001
+        return str(n)
 
 
-async def cmd_help(update: Update, _: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id if update.effective_user else None
-    kb = [
-        [InlineKeyboardButton(t(uid, "btn_lang"), callback_data="sys:lang")],
-    ]
-    await update.effective_message.reply_text(
-        t(uid, "help"),
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(kb),
-    )
-
-
-async def cmd_status(update: Update, _: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        return
-    up = format_uptime(time.time() - START_TIME)
-    has_cookies = "✅ Đã cấu hình" if (COOKIES and os.path.isfile(COOKIES)) else "❌ Chưa có"
-    has_proxy = "✅ Đã cấu hình" if PROXY else "❌ Không dùng"
-    has_loading = "✅ Có" if os.path.isfile(LOADING_IMG) else "❌ Chưa upload"
-    text = (
-        "📊 *Trạng thái TikTokDown (Admin)*\n"
-        f"• Uptime: `{up}`\n"
-        f"• Giới hạn file: `{MAX_MB} MB`\n"
-        f"• Ảnh chờ (`loading.JPG`): {has_loading}\n"
-        f"• Cookies (IG/FB): {has_cookies}\n"
-        f"• Proxy: {has_proxy}\n"
-        f"• Cobalt API: `{COBALT_API}`\n"
-        f"• Link đang nhớ: `{len(URL_CACHE)}`\n"
-        f"• User đã chọn ngôn ngữ: `{len(USER_LANG)}`"
-    )
-    await update.effective_message.reply_text(text, parse_mode="Markdown")
-
-
-async def cmd_audio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id if update.effective_user else None
-    if not ctx.args:
-        await update.effective_message.reply_text(t(uid, "audio_usage"), parse_mode="Markdown")
-        return
-    msg = await update.effective_message.reply_text(t(uid, "processing", mode="audio"))
-    await process_media(update.effective_message, ctx.args[0], "audio", msg, ctx.bot.username, uid)
-
-
-async def handle_link(update: Update, _: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id if update.effective_user else None
-    text = update.effective_message.text or ""
-    urls = URL_RE.findall(text)
-    if not urls:
-        return
-    url = urls[0]
-    platform = detect_platform(url)
-    if not platform:
-        return
-
-    uid = cache_url(url)
-
-    if os.path.isfile(LOADING_IMG):
-        with open(LOADING_IMG, "rb") as f:
-            status = await update.effective_message.reply_photo(
-                photo=f,
-                caption=t(user_id, "checking"),
-                reply_to_message_id=update.effective_message.message_id,
-            )
+def tg_alert_text(user, prev, cur, total):
+    d = cur - prev
+    if d > 0:
+        head = "vừa TĂNG +{} follow".format(fmt_num(d))
     else:
-        status = await update.effective_message.reply_text(
-            t(user_id, "checking"),
-            reply_to_message_id=update.effective_message.message_id,
-        )
-
-    img_count = 0
-    has_video = True
-
-    if platform == "tiktok":
-        try:
-            info = tiktok_via_tikwm(url)
-            img_count = len(info.get("images") or [])
-            has_video = bool(info.get("video"))
-        except Exception as e:
-            log.warning("Không lấy trước được thông tin TikTok: %s", e)
-
-    kb = []
-    if platform == "tiktok":
-        if img_count > 0:
-            kb.append([InlineKeyboardButton(t(user_id, "btn_gallery", n=img_count), callback_data=f"dl:auto:{uid}")])
-            kb.append([InlineKeyboardButton(t(user_id, "btn_photos"), callback_data=f"dl:image:{uid}")])
-        elif has_video:
-            kb.append([InlineKeyboardButton(t(user_id, "btn_video"), callback_data=f"dl:video:{uid}")])
-    else:
-        kb.append([InlineKeyboardButton(t(user_id, "btn_video"), callback_data=f"dl:video:{uid}")])
-        kb.append([InlineKeyboardButton(t(user_id, "btn_photos"), callback_data=f"dl:image:{uid}")])
-
-    kb.append([InlineKeyboardButton(t(user_id, "btn_audio"), callback_data=f"dl:audio:{uid}")])
-
-    await update_status(status, t(user_id, "choose_variant"), reply_markup=InlineKeyboardMarkup(kb))
+        head = "vừa GIẢM -{} follow".format(fmt_num(-d))
+    return "@{} {} ({} → {}) | Tổng: {}{} ({})".format(
+        user.lstrip("@"), head, fmt_num(prev), fmt_num(cur),
+        "+" if total >= 0 else "-", fmt_num(abs(total)),
+        datetime.now().strftime("%H:%M"))
 
 
-async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    user_id = query.from_user.id if query.from_user else None
-    data = query.data or ""
-
-    if data.startswith("lang:"):
-        lang_code = data.split(":", 1)[1]
-        if lang_code in ("vi", "en") and user_id:
-            USER_LANG[user_id] = lang_code
-        await query.answer(t(user_id, "lang_saved"))
-        kb = [
-            [InlineKeyboardButton(t(user_id, "btn_help"), callback_data="sys:help")],
-            [InlineKeyboardButton(t(user_id, "btn_lang"), callback_data="sys:lang")],
-        ]
-        await query.message.edit_text(
-            t(user_id, "help"),
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(kb),
-        )
-        return
-
-    await query.answer()
-
-    if data == "sys:lang":
-        await query.message.edit_text(
-            "🌐 Vui lòng chọn ngôn ngữ / Please choose your language:",
-            reply_markup=language_keyboard(),
-        )
-        return
-
-    if data == "sys:help":
-        await query.message.reply_text(t(user_id, "help"), parse_mode="Markdown")
-        return
-
-    if data.startswith("dl:"):
-        parts = data.split(":", 2)
-        if len(parts) != 3:
-            return
-        _, mode, uid = parts
-        url = URL_CACHE.get(uid)
-        if not url:
-            await update_status(query.message, t(user_id, "expired"))
-            return
-        await update_status(query.message, t(user_id, "processing", mode=mode))
-        await query.message.chat.send_action(ChatAction.TYPING)
-        await process_media(query.message, url, mode, query.message, ctx.bot.username, user_id)
-
-
-async def on_error(update, context):
-    log.error("Lỗi không bắt được: %s", context.error)
-
-
-# --------------------------------------------------------------------- main --
 def main():
-    if not TOKEN:
-        print("Thiếu token! Chạy: BOT_TOKEN=xxx python bot.py")
-        sys.exit(1)
+    ap = argparse.ArgumentParser(
+        description="Theo dõi follower TikTok theo thời gian thực")
+    ap.add_argument("users", nargs="+", help="username (@abc) hoặc numeric user id")
+    ap.add_argument("-i", "--interval", type=float, default=15.0,
+                    help="giây giữa 2 lần poll (mặc định 15, tối thiểu 3)")
+    ap.add_argument("--csv", default="follow_tracker.csv", help="file log CSV")
+    ap.add_argument("--once", action="store_true", help="poll 1 lần rồi thoát")
+    ap.add_argument("--beep", action="store_true", help="kêu tiếng khi có thay đổi")
+    ap.add_argument("--max-errors", type=int, default=12,
+                    help="cảnh báo sau N lỗi liên tiếp (mặc định 12)")
+    ap.add_argument("--tg-token",
+                    default=os.environ.get("TG_BOT_TOKEN") or os.environ.get("TT_TG_TOKEN"),
+                    help="Bot token Telegram (hoặc env TG_BOT_TOKEN)")
+    ap.add_argument("--tg-chat",
+                    default=os.environ.get("TG_CHAT_ID") or os.environ.get("TT_TG_CHAT"),
+                    help="Chat id Telegram (hoặc env TG_CHAT_ID)")
+    ap.add_argument("--min-alert", type=int, default=1,
+                    help="chỉ bắn Telegram khi |delta| >= N (mặc định 1)")
+    ap.add_argument("--drop-guard", type=int, default=50,
+                    help="bỏ qua số liệu rác khi follow rơi quá N%% (0 = tắt)")
+    args = ap.parse_args()
 
-    threading.Thread(target=run_health_server, daemon=True).start()
+    tg_on = bool(args.tg_token and args.tg_chat)
+    if tg_on:
+        ok = tg_send(args.tg_token, args.tg_chat,
+                     "🟢 TT Follow Tracker khởi động — theo dõi: " + ", ".join(users))
+        print("{}Telegram alert: {}{}".format(
+            C.Y,
+            "BẬT (đã gửi tin thử)" if ok else "BẬT nhưng gửi thử THẤT BẠI — kiểm tra token/chat",
+            C.X))
+    elif args.tg_token or args.tg_chat:
+        print("{}Telegram alert: thiếu token hoặc chat id -> TẮT{}".format(C.Y, C.X))
 
-    app = Application.builder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_help))
-    app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("audio", cmd_audio))
-    app.add_handler(CallbackQueryHandler(handle_callback))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
-    app.add_error_handler(on_error)
+    users = [u.strip() for u in args.users if u.strip()]
+    interval = max(3.0, args.interval)
 
-    log.info("TikTokDown đã chạy. Ctrl+C để dừng.")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    state = {u: {"prev": None, "first": None, "t0": time.time(), "errors": 0}
+             for u in users}
+
+    new_csv = not os.path.exists(args.csv) or os.path.getsize(args.csv) == 0
+    fh = open(args.csv, "a", newline="", encoding="utf-8")
+    w = csv.writer(fh)
+    if new_csv:
+        w.writerow(["ts", "user", "followers", "delta", "following",
+                    "hearts", "videos", "source", "nickname"])
+        fh.flush()
+
+    print("{}TT Follow Tracker{} — {} tài khoản, poll mỗi {}s, log: {}".format(
+        C.BOLD, C.X, len(users), interval, args.csv))
+    print("{}{}{}".format(C.D, "-" * 78, C.X))
+
+    try:
+        while True:
+            ts = datetime.now().strftime("%H:%M:%S")
+            for u in users:
+                st = state[u]
+                try:
+                    d = fetch(u)
+                except Exception:  # noqa: BLE001
+                    d = None
+
+                if not d:
+                    st["errors"] += 1
+                    print("[{}] {} {}{:<22}{} ❌ không lấy được dữ liệu ({}/{})".format(
+                        ts, C.R, C.BOLD, u, C.X, st["errors"], args.max_errors))
+                    continue
+
+                st["errors"] = 0
+                cur = d["followers"]
+                prev = st["prev"]
+                # bỏ số liệu rác: follow rơi về 0 hoặc giảm quá --drop-guard %
+                if prev and args.drop_guard > 0 and (
+                        cur == 0 or (prev - cur) * 100.0 / max(prev, 1) > args.drop_guard):
+                    print("[{}] {:<22} ⚠️  số liệu bất thường {} → {} — bỏ qua vòng này".format(
+                        ts, u, fmt_k(prev), fmt_k(cur)))
+                    continue
+                if st["first"] is None:
+                    st["first"] = cur
+                delta = 0 if prev is None else cur - prev
+
+                if prev is None:
+                    print("[{}] {:<22} 👤 follow {} | đang follow {} | ❤ {} 🎬 {} {}[{}]{}".format(
+                        ts, u, C.BOLD + fmt_k(cur) + C.X, fmt_k(d["following"]),
+                        fmt_k(d["hearts"]), d["videos"], C.D, d["source"], C.X))
+                else:
+                    total = cur - st["first"]
+                    elapsed = max(time.time() - st["t0"], 1e-6)
+                    if delta != 0:
+                        if args.beep:
+                            beep()
+                        print("[{}] {:<22} 👤 {} → {}{}  {}Σ {:+d}{} | ⏱ {:.0f}s {}({:+.2f}/phút){}  {}{}".format(
+                            ts, u, fmt_k(prev), C.BOLD + fmt_k(cur) + C.X,
+                            fmt_delta(delta), C.D, total, C.X, elapsed,
+                            C.D, delta * 60.0 / elapsed, C.X,
+                            C.Y, "🔔" if args.beep else "", C.X))
+                        if tg_on and abs(delta) >= args.min_alert:
+                            tg_send(args.tg_token, args.tg_chat,
+                                    tg_alert_text(u, prev, cur, total))
+                    else:
+                        print("[{}] {:<22} 👤 {}  không đổi  {}Σ {:+d}{}".format(
+                            ts, u, fmt_k(cur), C.D, total, C.X))
+
+                st["prev"] = cur
+                w.writerow([datetime.now().isoformat(timespec="seconds"), u, cur,
+                            delta, d["following"], d["hearts"], d["videos"],
+                            d["source"], d["nickname"]])
+                fh.flush()
+
+            if args.once:
+                break
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\n{}Dừng theo dõi. Log đã lưu: {}{}".format(C.Y, args.csv, C.X))
+    finally:
+        fh.close()
 
 
 if __name__ == "__main__":
