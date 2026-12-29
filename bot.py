@@ -6,9 +6,10 @@ TikTokDown — Tải video/ảnh/nhạc TikTok / Facebook / Reels / Instagram / 
 Tính năng:
 - Chọn ngôn ngữ 🇻🇳 Tiếng Việt / 🇺🇸 English ngay khi bắt đầu (/start)
 - Reply tin nhắn riêng dưới video/ảnh TikTok: <blockquote>@username + caption</blockquote> + Country: ...
-- Theo dõi follower TikTok realtime (/follow, /unfollow, /following)
+- Theo dõi follower TikTok realtime cào trực tiếp từ TikTok (fix 403 + lọc lỗi 0)
+- Mẫu báo biến động 1 dòng: 📈/📉 @user vừa TĂNG/GIẢM ... | Tổng: ...
 - HTTP Health Server (GET + HEAD) cho Render & UptimeRobot
-- Ảnh chờ loading.JPG + Menu nút bấm xếp dọc giống TikArchive
+- Ảnh chờ loading.JPG (tự chuyển tin nhắn chữ nếu không có file)
 - Caption Source ❖ Via (bấm được)
 - Tối ưu URL Instagram + Cobalt API (20s) + fallback yt-dlp
 - Đầy đủ lựa chọn Video / VideoGallery / Photos / Audio (MP3)
@@ -19,6 +20,7 @@ import re
 import sys
 import glob
 import html
+import json
 import time
 import uuid
 import shutil
@@ -56,7 +58,7 @@ PROXY = os.getenv("PROXY")
 COOKIES = os.getenv("IG_COOKIES")
 LOADING_IMG = "loading.JPG"
 START_TIME = time.time()
-CHECK_INTERVAL = 60  # Kiểm tra follower mỗi 60 giây
+CHECK_INTERVAL = 60  # Kiểm tra follower mỗi 60 giây (có thể giảm xuống 30 nếu theo dõi ít người)
 
 URL_RE = re.compile(r"https?://\S+", re.I)
 TIKTOK_HOSTS = ("tiktok.com", "vm.tiktok", "vt.tiktok", "douyin.com")
@@ -81,7 +83,7 @@ log = logging.getLogger("tiktokdown")
 
 URL_CACHE: dict[str, str] = {}
 USER_LANG: dict[int, str] = {}  # Lưu ngôn ngữ theo user_id: 'vi' hoặc 'en'
-# Lưu danh sách theo dõi: {chat_id: {username: {"count": int, "nickname": str}}}
+# Lưu danh sách theo dõi: {chat_id: {username: {"count": int, "start_count": int, "nickname": str}}}
 FOLLOW_TRACK: dict[int, dict[str, dict]] = {}
 
 # --------------------------------------------------------------- ngôn ngữ ----
@@ -272,6 +274,17 @@ def format_uptime(seconds: float) -> str:
     return " ".join(parts)
 
 
+def fmt_num(n: int) -> str:
+    """Đổi 3038 -> 3.038 chuẩn định dạng Việt Nam."""
+    return f"{n:,}".replace(",", ".")
+
+
+def fmt_signed(n: int) -> str:
+    """Đổi 2286 -> +2.286, -1 -> -1."""
+    sign = "+" if n > 0 else ""
+    return f"{sign}{fmt_num(n)}"
+
+
 def country_name(code: str) -> str:
     if not code:
         return "Unknown"
@@ -318,33 +331,65 @@ async def update_status(msg, text: str, reply_markup=None):
 
 # ----------------------------------------- Theo dõi Follower TikTok realtime --
 def fetch_tiktok_user_info(username: str) -> dict:
-    """Lấy thông tin user TikTok (số follow, nickname) qua tikwm user/info API."""
+    """Lấy số follower TikTok trực tiếp từ trang cá nhân (tránh lỗi 403 của tikwm)."""
     clean_user = username.lstrip("@").strip()
+    url = f"https://www.tiktok.com/@{clean_user}"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": "https://www.tiktok.com/",
+    }
     r = requests.get(
-        "https://www.tikwm.com/api/user/info",
-        params={"unique_id": clean_user},
+        url,
+        headers=headers,
         timeout=20,
         proxies={"http": PROXY, "https": PROXY} if PROXY else None,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        },
     )
     r.raise_for_status()
-    data = r.json()
-    if data.get("code") != 0 or not data.get("data"):
-        raise RuntimeError(data.get("msg") or "Không tìm thấy user TikTok này.")
-    stats = data["data"].get("stats") or {}
-    user_obj = data["data"].get("user") or {}
-    return {
-        "unique_id": user_obj.get("uniqueId") or clean_user,
-        "nickname": user_obj.get("nickname") or clean_user,
-        "followers": int(stats.get("followerCount") or 0),
-        "likes": int(stats.get("heartCount") or 0),
-    }
+    html_text = r.text
+
+    # Cách 1: Đọc JSON __UNIVERSAL_DATA_FOR_REHYDRATION__ (chính xác nhất)
+    m = re.search(
+        r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
+        html_text,
+        re.S,
+    )
+    if m:
+        data = json.loads(m.group(1))
+        user_detail = data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail", {})
+        user_info = user_detail.get("userInfo", {})
+        user_obj = user_info.get("user", {})
+        stats = user_info.get("stats", {})
+        if stats and "followerCount" in stats:
+            return {
+                "unique_id": user_obj.get("uniqueId") or clean_user,
+                "nickname": user_obj.get("nickname") or clean_user,
+                "followers": int(stats.get("followerCount") or 0),
+                "likes": int(stats.get("heartCount") or 0),
+            }
+
+    # Cách 2: Regex dự phòng trực tiếp trong HTML
+    m_fol = re.search(r'"followerCount"\s*:\s*(\d+)', html_text)
+    m_like = re.search(r'"heartCount"\s*:\s*(\d+)', html_text)
+    m_nick = re.search(r'"nickname"\s*:\s*"([^"]+)"', html_text)
+    if m_fol:
+        return {
+            "unique_id": clean_user,
+            "nickname": m_nick.group(1) if m_nick else clean_user,
+            "followers": int(m_fol.group(1)),
+            "likes": int(m_like.group(1)) if m_like else 0,
+        }
+
+    raise RuntimeError("Không đọc được số follower (TikTok có thể đang yêu cầu captcha hoặc đổi giao diện).")
 
 
 async def follow_monitor_loop(app: Application):
-    """Vòng lặp chạy nền kiểm tra tăng/giảm follower theo thời gian thực."""
+    """Vòng lặp chạy nền kiểm tra tăng/giảm follower và tự nhắn đúng mẫu 1 dòng."""
     while True:
         await asyncio.sleep(CHECK_INTERVAL)
         if not FOLLOW_TRACK:
@@ -354,7 +399,10 @@ async def follow_monitor_loop(app: Application):
         latest_stats: dict[str, dict] = {}
         for uname in all_users:
             try:
-                latest_stats[uname] = await asyncio.to_thread(fetch_tiktok_user_info, uname)
+                data = await asyncio.to_thread(fetch_tiktok_user_info, uname)
+                # Bỏ qua nếu TikTok trả lỗi 0 (tránh báo nhầm 3.125 -> 0)
+                if data["followers"] > 0:
+                    latest_stats[uname] = data
             except Exception as e:
                 log.warning("follow check fail @%s: %s", uname, e)
 
@@ -365,23 +413,27 @@ async def follow_monitor_loop(app: Application):
                     continue
                 old_count = info["count"]
                 new_count = new_data["followers"]
+                start_count = info.get("start_count", old_count)
                 diff = new_count - old_count
                 if diff != 0:
                     users_map[uname]["count"] = new_count
                     users_map[uname]["nickname"] = new_data["nickname"]
-                    arrow = "📈 +" if diff > 0 else "📉 "
-                    text = (
-                        f"🔔 *Cập nhật Follower*\n"
-                        f"• User: *{new_data['nickname']}* (`@{uname}`)\n"
-                        f"• Thay đổi: `{arrow}{diff:,}`\n"
-                        f"• Hiện tại: `{new_count:,}` (trước: `{old_count:,}`)"
-                    )
-                    try:
-                        await app.bot.send_message(
-                            chat_id=chat_id,
-                            text=text,
-                            parse_mode="Markdown",
+                    total_diff = new_count - start_count
+
+                    if diff > 0:
+                        text = (
+                            f"📈 @{uname} vừa TĂNG +{fmt_num(diff)} follow "
+                            f"({fmt_num(old_count)} → {fmt_num(new_count)}) | "
+                            f"Tổng: {fmt_signed(total_diff)}"
                         )
+                    else:
+                        text = (
+                            f"📉 @{uname} vừa GIẢM {fmt_num(diff)} follow "
+                            f"({fmt_num(old_count)} → {fmt_num(new_count)}) | "
+                            f"Tổng: {fmt_signed(total_diff)}"
+                        )
+                    try:
+                        await app.bot.send_message(chat_id=chat_id, text=text)
                     except Exception as e:
                         log.warning("Gửi thông báo follow lỗi cho %s: %s", chat_id, e)
 
@@ -811,13 +863,14 @@ async def cmd_follow(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         real_user = info["unique_id"].lower()
         FOLLOW_TRACK.setdefault(chat_id, {})[real_user] = {
             "count": info["followers"],
+            "start_count": info["followers"],
             "nickname": info["nickname"],
         }
         await msg.edit_text(
             f"✅ *Đang theo dõi theo thời gian thực!*\n"
             f"• User: *{info['nickname']}* (`@{info['unique_id']}`)\n"
-            f"• Follower hiện tại: `{info['followers']:,}`\n"
-            f"• Tổng tim: `{info['likes']:,}`\n\n"
+            f"• Follower hiện tại: `{fmt_num(info['followers'])}`\n"
+            f"• Tổng tim: `{fmt_num(info['likes'])}`\n\n"
             f"Bot sẽ tự báo ngay khi số follow tăng/giảm (kiểm tra mỗi {CHECK_INTERVAL}s).\n"
             f"Dừng theo dõi: `/unfollow @{info['unique_id']}`",
             parse_mode="Markdown",
@@ -851,7 +904,11 @@ async def cmd_following(update: Update, _: ContextTypes.DEFAULT_TYPE):
         return
     lines = ["📋 *Danh sách đang theo dõi:*"]
     for uname, info in users_map.items():
-        lines.append(f"• *{info['nickname']}* (`@{uname}`): `{info['count']:,}` follow")
+        diff = info["count"] - info.get("start_count", info["count"])
+        lines.append(
+            f"• *{info['nickname']}* (`@{uname}`): `{fmt_num(info['count'])}` follow "
+            f"(Tổng: `{fmt_signed(diff)}`)"
+        )
     await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
