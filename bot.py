@@ -6,7 +6,8 @@ TikTokDown — Tải video/ảnh/nhạc TikTok / Facebook / Reels / Instagram / 
 Tính năng:
 - Chọn ngôn ngữ 🇻🇳 Tiếng Việt / 🇺🇸 English ngay khi bắt đầu (/start)
 - Reply tin nhắn riêng dưới video/ảnh TikTok: <blockquote>@username + caption</blockquote> + Country: ...
-- Theo dõi follower TikTok realtime cào trực tiếp từ TikTok (fix 403 + lọc lỗi 0)
+- Theo dõi follower TikTok realtime cào trực tiếp từ TikTok (chống cache + fix 403 + lọc lỗi 0)
+- Log CHECK @user mỗi lượt kiểm tra để theo dõi trong Render Logs
 - Mẫu báo biến động 1 dòng: 📈/📉 @user vừa TĂNG/GIẢM ... | Tổng: ...
 - HTTP Health Server (GET + HEAD) cho Render & UptimeRobot
 - Ảnh chờ loading.JPG (tự chuyển tin nhắn chữ nếu không có file)
@@ -331,9 +332,9 @@ async def update_status(msg, text: str, reply_markup=None):
 
 # ----------------------------------------- Theo dõi Follower TikTok realtime --
 def fetch_tiktok_user_info(username: str) -> dict:
-    """Lấy số follower TikTok trực tiếp từ trang cá nhân (tránh lỗi 403 của tikwm)."""
+    """Lấy số follower TikTok trực tiếp từ trang cá nhân (chống cache, tránh 403)."""
     clean_user = username.lstrip("@").strip()
-    url = f"https://www.tiktok.com/@{clean_user}"
+    url = f"https://www.tiktok.com/@{clean_user}?t={int(time.time())}"
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -342,6 +343,8 @@ def fetch_tiktok_user_info(username: str) -> dict:
         ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
         "Referer": "https://www.tiktok.com/",
     }
     r = requests.get(
@@ -400,6 +403,7 @@ async def follow_monitor_loop(app: Application):
         for uname in all_users:
             try:
                 data = await asyncio.to_thread(fetch_tiktok_user_info, uname)
+                log.info("CHECK @%s -> %s followers", uname, data["followers"])
                 # Bỏ qua nếu TikTok trả lỗi 0 (tránh báo nhầm 3.125 -> 0)
                 if data["followers"] > 0:
                     latest_stats[uname] = data
