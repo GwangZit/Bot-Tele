@@ -2,12 +2,12 @@
 # -*- coding: utf-8 -*-
 """
 TikTokDown — Tải video/ảnh/nhạc TikTok / Facebook / Reels / Instagram / Threads
-+ Theo dõi Follower TikTok theo thời gian thực (/follow) — chế độ báo liên tục (Cách 2).
++ Theo dõi Follower TikTok theo thời gian thực (/follow) — chỉ báo khi tăng/giảm.
 Tính năng:
 - Chọn ngôn ngữ 🇻🇳 Tiếng Việt / 🇺🇸 English ngay khi bắt đầu (/start)
 - Reply tin nhắn riêng dưới video/ảnh TikTok: <blockquote>@username + caption</blockquote> + Country: ...
 - Theo dõi follower TikTok realtime cào trực tiếp từ TikTok (chống cache + fix 403 + lọc lỗi 0)
-- Báo cáo liên tục mỗi 60s (tăng / giảm / giữ nguyên)
+- Chỉ gửi thông báo khi số follower TĂNG hoặc GIẢM (bỏ giữ nguyên)
 - Log CHECK @user mỗi lượt kiểm tra để theo dõi trong Render Logs
 - HTTP Health Server (GET + HEAD) cho Render & UptimeRobot
 - Ảnh chờ loading.JPG (tự chuyển tin nhắn chữ nếu không có file)
@@ -59,7 +59,7 @@ PROXY = os.getenv("PROXY")
 COOKIES = os.getenv("IG_COOKIES")
 LOADING_IMG = "loading.JPG"
 START_TIME = time.time()
-CHECK_INTERVAL = 60  # Kiểm tra và báo cáo mỗi 60 giây
+CHECK_INTERVAL = 60  # Kiểm tra mỗi 60 giây (chỉ nhắn khi tăng/giảm)
 
 URL_RE = re.compile(r"https?://\S+", re.I)
 TIKTOK_HOSTS = ("tiktok.com", "vm.tiktok", "vt.tiktok", "douyin.com")
@@ -100,7 +100,7 @@ TEXTS = {
             "/start — Chọn ngôn ngữ & mở menu chính\n"
             "/help — Xem hướng dẫn\n"
             "/audio `<link>` — Tải nhanh nhạc MP3\n"
-            "/follow `<@username>` — Theo dõi follow TikTok realtime (báo mỗi 60s)\n"
+            "/follow `<@username>` — Theo dõi follow TikTok realtime\n"
             "/unfollow `<@username>` — Dừng theo dõi\n"
             "/following — Xem danh sách đang theo dõi\n\n"
             f"📦 Giới hạn file: {MAX_MB}MB (giới hạn Telegram)."
@@ -141,7 +141,7 @@ TEXTS = {
             "/start — Choose language & main menu\n"
             "/help — Show instructions\n"
             "/audio `<link>` — Quick download MP3 audio\n"
-            "/follow `<@username>` — Track TikTok followers realtime (every 60s)\n"
+            "/follow `<@username>` — Track TikTok followers realtime\n"
             "/unfollow `<@username>` — Stop tracking\n"
             "/following — Show tracked list\n\n"
             f"📦 File size limit: {MAX_MB}MB (Telegram limit)."
@@ -392,7 +392,7 @@ def fetch_tiktok_user_info(username: str) -> dict:
 
 
 async def follow_monitor_loop(app: Application):
-    """Vòng lặp chạy nền kiểm tra và gửi báo cáo LIÊN TỤC mỗi CHECK_INTERVAL giây."""
+    """Vòng lặp chạy nền kiểm tra mỗi CHECK_INTERVAL giây, chỉ báo khi tăng hoặc giảm."""
     while True:
         await asyncio.sleep(CHECK_INTERVAL)
         if not FOLLOW_TRACK:
@@ -420,31 +420,27 @@ async def follow_monitor_loop(app: Application):
                 start_count = info.get("start_count", old_count)
                 diff = new_count - old_count
 
-                users_map[uname]["count"] = new_count
-                users_map[uname]["nickname"] = new_data["nickname"]
-                total_diff = new_count - start_count
+                if diff != 0:
+                    users_map[uname]["count"] = new_count
+                    users_map[uname]["nickname"] = new_data["nickname"]
+                    total_diff = new_count - start_count
 
-                if diff > 0:
-                    text = (
-                        f"📈 @{uname} vừa TĂNG +{fmt_num(diff)} follow "
-                        f"({fmt_num(old_count)} → {fmt_num(new_count)}) | "
-                        f"Tổng: {fmt_signed(total_diff)}"
-                    )
-                elif diff < 0:
-                    text = (
-                        f"📉 @{uname} vừa GIẢM {fmt_num(diff)} follow "
-                        f"({fmt_num(old_count)} → {fmt_num(new_count)}) | "
-                        f"Tổng: {fmt_signed(total_diff)}"
-                    )
-                else:
-                    text = (
-                        f"⏸ @{uname} giữ nguyên ({fmt_num(new_count)} follow) | "
-                        f"Tổng: {fmt_signed(total_diff)}"
-                    )
-                try:
-                    await app.bot.send_message(chat_id=chat_id, text=text)
-                except Exception as e:
-                    log.warning("Gửi thông báo follow lỗi cho %s: %s", chat_id, e)
+                    if diff > 0:
+                        text = (
+                            f"📈 @{uname} vừa TĂNG +{fmt_num(diff)} follow "
+                            f"({fmt_num(old_count)} → {fmt_num(new_count)}) | "
+                            f"Tổng: {fmt_signed(total_diff)}"
+                        )
+                    else:
+                        text = (
+                            f"📉 @{uname} vừa GIẢM {fmt_num(diff)} follow "
+                            f"({fmt_num(old_count)} → {fmt_num(new_count)}) | "
+                            f"Tổng: {fmt_signed(total_diff)}"
+                        )
+                    try:
+                        await app.bot.send_message(chat_id=chat_id, text=text)
+                    except Exception as e:
+                        log.warning("Gửi thông báo follow lỗi cho %s: %s", chat_id, e)
 
 
 # ------------------------------------------------------- TikTok qua tikwm ----
@@ -876,11 +872,11 @@ async def cmd_follow(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "nickname": info["nickname"],
         }
         await msg.edit_text(
-            f"✅ *Đang theo dõi liên tục mỗi {CHECK_INTERVAL}s!*\n"
+            f"✅ *Đang theo dõi theo thời gian thực!*\n"
             f"• User: *{info['nickname']}* (`@{info['unique_id']}`)\n"
             f"• Follower hiện tại: `{fmt_num(info['followers'])}`\n"
             f"• Tổng tim: `{fmt_num(info['likes'])}`\n\n"
-            f"Bot sẽ tự báo mỗi {CHECK_INTERVAL}s (tăng, giảm, hoặc giữ nguyên).\n"
+            f"Bot sẽ tự báo ngay khi số follow tăng hoặc giảm (kiểm tra mỗi {CHECK_INTERVAL}s).\n"
             f"Dừng theo dõi: `/unfollow @{info['unique_id']}`",
             parse_mode="Markdown",
         )
